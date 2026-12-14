@@ -1,0 +1,27 @@
+#!/bin/sh
+case "$1" in
+ list) echo '{"status":{},"measure":{},"reset":{}}' ;;
+ call)
+  case "$2" in
+   status)
+    state=/var/run/net-merge/status.json
+    if [ -s "$state" ]; then
+     stamp="$(jsonfilter -i "$state" -e '@.time' 2>/dev/null)"
+     if [ -n "$stamp" ] && [ $(( $(date +%s) - stamp )) -le 45 ]; then
+      cat "$state" && exit 0
+     fi
+    fi
+    echo '{"running":false,"links":[]}'
+    ;;
+   measure|reset)
+    case "$2" in
+     measure) sig="$(kill -l USR1)" ;;
+     reset) sig="$(kill -l USR2)" ;;
+    esac
+    ubus call service signal "{\"name\":\"net-merge\",\"instance\":\"controller\",\"signal\":$sig}" >/dev/null || exit 1
+    echo '{"ok":true}'
+    ;;
+   *) exit 1 ;;
+  esac ;;
+ *) exit 1 ;;
+esac

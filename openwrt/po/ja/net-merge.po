@@ -1,0 +1,206 @@
+msgid ""
+msgstr ""
+"Language: ja\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Download and upload history"
+msgstr "下り・上り速度の履歴"
+
+msgid "Blue: download. Orange: upload. Peak"
+msgstr "青が下り、オレンジが上り。最大値"
+
+msgid "Net Merge"
+msgstr "Net Merge"
+
+msgid "Settings"
+msgstr "設定"
+
+msgid "General Settings"
+msgstr "一般設定"
+
+msgid "Advanced Settings"
+msgstr "詳細設定"
+
+msgid "Enable"
+msgstr "有効にする"
+
+msgid "Start at boot"
+msgstr "起動時に開始"
+
+msgid "Failover"
+msgstr "フェイルオーバー"
+
+msgid "Auto Pause"
+msgstr "自動一時停止"
+
+msgid "Game Mode (prefer low latency for UDP)"
+msgstr "ゲームモード（UDPで低遅延の回線を優先）"
+
+msgid "IPv6 (match the source prefix to its WAN)"
+msgstr "IPv6（送信元プレフィックスに対応するWANを使用）"
+
+msgid "Load balancing"
+msgstr "負荷分散"
+
+msgid "Automatic"
+msgstr "自動"
+
+msgid "Manual"
+msgstr "手動"
+
+msgid "LAN networks"
+msgstr "LANネットワーク"
+
+msgid "Space-separated logical networks. Configure WAN interfaces and masquerading in OpenWrt first."
+msgstr "論理ネットワーク名を空白で区切って指定します。先にOpenWrtでWANとマスカレードを設定してください。"
+
+msgid "IPv4 TCP probe"
+msgstr "IPv4 TCP疎通確認先"
+
+msgid "Alternate IPv4 probe"
+msgstr "予備のIPv4疎通確認先"
+
+msgid "IPv6 TCP probe"
+msgstr "IPv6 TCP疎通確認先"
+
+msgid "Probe interval (s)"
+msgstr "確認間隔（秒）"
+
+msgid "Failures before switching"
+msgstr "切り替えまでの連続失敗回数"
+
+msgid "Route MTU (0 for automatic)"
+msgstr "経路MTU（0で自動）"
+
+msgid "UDP session budget"
+msgstr "UDPセッション数の目安"
+
+msgid "UDP timeout (s)"
+msgstr "UDPタイムアウト（秒）"
+
+msgid "Reference server (IPv4:port)"
+msgstr "基準測定サーバー（IPv4:ポート）"
+
+msgid "Manual HTTP test. Transfers up to 8 MiB each way per WAN. Save and apply the server before testing."
+msgstr "手動のHTTP測定で、回線ごとに上下各最大8 MiBを転送します。測定前にサーバー設定を保存して適用してください。"
+
+msgid "WAN interfaces"
+msgstr "WANインターフェース"
+
+msgid "Lower priority numbers are preferred. Set a limit to 0 for unlimited. Limits use packet policing."
+msgstr "優先順位は小さい数値を優先します。速度制限は0で無制限です。上限を超えたパケットを破棄します。"
+
+msgid "Network"
+msgstr "ネットワーク"
+
+msgid "IPv6 network"
+msgstr "IPv6ネットワーク"
+
+msgid "Same network"
+msgstr "同じネットワーク"
+
+msgid "Stable slot"
+msgstr "固定スロット番号"
+
+msgid "Choose a unique value."
+msgstr "重複しない値を選んでください。"
+
+msgid "Weight"
+msgstr "ウェイト"
+
+msgid "Priority"
+msgstr "優先順位"
+
+msgid "Download limit (Mbit/s)"
+msgstr "下り制限（Mbit/s）"
+
+msgid "Upload limit (Mbit/s)"
+msgstr "上り制限（Mbit/s）"
+
+msgid "Custom IPv4 probe"
+msgstr "個別のIPv4疎通確認先"
+
+msgid "Link identity (change when switching providers)"
+msgstr "回線識別名（事業者を変更したときに更新）"
+
+msgid "WAN"
+msgstr "WAN"
+
+msgid "Status"
+msgstr "状態"
+
+msgid "Download"
+msgstr "下り"
+
+msgid "Upload"
+msgstr "上り"
+
+msgid "RTT"
+msgstr "往復遅延"
+
+msgid "Load"
+msgstr "負荷"
+
+msgid "Connections"
+msgstr "接続数"
+
+msgid "Received"
+msgstr "受信量"
+
+msgid "Sent"
+msgstr "送信量"
+
+msgid "Estimated down / up"
+msgstr "推定速度 下り / 上り"
+
+msgid "New flows"
+msgstr "新規接続の割合"
+
+msgid "Measure baseline"
+msgstr "基準速度を測定"
+
+msgid "Reset learning"
+msgstr "学習データをリセット"
+
+msgid "Log"
+msgstr "ログ"
+
+msgid "Stopped"
+msgstr "停止中"
+
+msgid "Error"
+msgstr "エラー"
+
+msgid "Measuring"
+msgstr "測定中"
+
+msgid "Running"
+msgstr "稼働中"
+
+msgid "Normal routing"
+msgstr "通常ルーティング"
+
+msgid "Connection counters unavailable"
+msgstr "接続数を取得できません"
+
+msgid "Connection counters unavailable. Using bandwidth, load and RTT."
+msgstr "接続数を取得できないため、帯域・負荷・往復遅延で振り分けています。"
+
+msgid "Connection counters sampled from"
+msgstr "接続数の定期取得元"
+
+msgid "No connlimit. UDP budget checked periodically, bursts may exceed it."
+msgstr "connlimit が使えないため、UDP の上限は定期的に確認します。短時間に接続が集中すると上限を超えることがあります。"
+
+msgid "No connlimit or counters. UDP session budget disabled."
+msgstr "connlimit と接続数が使えないため、UDP セッション数の制限は無効です。"
+
+msgid "Custom UDP timeout unavailable. Using kernel defaults."
+msgstr "UDP タイムアウトを変更できないため、カーネルの既定値を使っています。"
+
+msgid "Down"
+msgstr "切断"
+
+msgid "Applying settings…"
+msgstr "設定を適用中…"

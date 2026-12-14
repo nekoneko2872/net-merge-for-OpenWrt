@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$2" in
+ uci) cat /tmp/config.json ;;
+ network.interface) cat /tmp/interfaces.json ;;
+ *) exit 1 ;;
+esac

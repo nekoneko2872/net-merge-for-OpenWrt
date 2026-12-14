@@ -1,0 +1,13 @@
+{
+ "luci-app-net-merge": {
+  "description": "Manage Net Merge",
+  "read": {
+   "ubus": { "net-merge": ["status"], "network.interface": ["dump"] },
+   "uci": ["net-merge"]
+  },
+  "write": {
+   "ubus": { "net-merge": ["measure", "reset"] },
+   "uci": ["net-merge"]
+  }
+ }
+}

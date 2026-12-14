@@ -1,0 +1,366 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"os"
+	"os/signal"
+	"reflect"
+	"runtime"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"net-merge/internal/engine"
+	"net-merge/internal/nics"
+)
+
+type Controller struct {
+	c                              Config
+	topo                           Topology
+	fw                             Firewall
+	counts                         Counts
+	sched                          *engine.Scheduler
+	samples                        []engine.KernelSample
+	scores                         []engine.KernelScore
+	last, refresh, write, measured time.Time
+	cpu, idle                      uint64
+	log                            []string
+	learned                        engine.LearnedBandwidth
+	results                        <-chan measurement
+	cancel                         context.CancelFunc
+}
+
+func (d *Controller) note(msg string) {
+	line := time.Now().Format("15:04:05") + " " + msg
+	if len(d.log) > 0 && d.log[len(d.log)-1][9:] == msg {
+		return
+	}
+	if len(d.log) >= 32 {
+		d.log = d.log[1:]
+	}
+	d.log = append(d.log, line)
+}
+func loadLearning() engine.LearnedBandwidth {
+	var v engine.LearnedBandwidth
+	if st, e := os.Stat(learnFile); e == nil && st.Size() < 65536 {
+		if b, e := os.ReadFile(learnFile); e == nil {
+			json.Unmarshal(b, &v)
+		}
+	}
+	return v
+}
+func (d *Controller) persist() {
+	now := time.Now()
+	if now.Sub(d.write) < 6*time.Hour {
+		return
+	}
+	data := d.sched.ExportLearning()
+	dirty := false
+	for _, a := range data.Links {
+		for i, b := range a.Capacity[0] {
+			if b < 50000 || a.Samples[0][i] < 3 {
+				continue
+			}
+			changed := true
+			for _, old := range d.learned.Links {
+				if a.Name == old.Name && now.Sub(old.Updated) < 18*time.Hour && math.Abs(old.Capacity[0][i]-b) < b*.15 {
+					changed = false
+				}
+			}
+			dirty = dirty || changed
+		}
+	}
+	if !dirty {
+		return
+	}
+	d.write = now
+	b, e := json.Marshal(data)
+	if e == nil {
+		e = atomicWrite(learnFile, b)
+	}
+	if e != nil {
+		d.note("learning: " + e.Error())
+		return
+	}
+	d.learned = data
+}
+func (d *Controller) reset() {
+	if d.cancel != nil {
+		d.cancel()
+		d.results = nil
+	}
+	d.learned = engine.LearnedBandwidth{}
+	d.write = time.Time{}
+	for _, l := range d.topo.Links {
+		l.Base = [2]float64{}
+	}
+	if d.sched != nil {
+		d.sched.ResetLearning()
+	}
+	if e := os.Remove(learnFile); e != nil && !os.IsNotExist(e) {
+		d.note(e.Error())
+		return
+	}
+	d.note("learning reset")
+}
+func (d *Controller) updateTopology(t Topology) {
+	old := d.topo
+	changed := d.sched == nil || len(old.Links) != len(t.Links)
+	for i, l := range t.Links {
+		if i >= len(old.Links) || old.Links[i].Key != l.Key || !reflect.DeepEqual(l.Paths, old.Links[i].Paths) {
+			changed = true
+			continue
+		}
+		t.Links[i] = old.Links[i]
+	}
+	d.topo = t
+	if !changed {
+		return
+	}
+	var ns []nics.Nic
+	for _, l := range t.Links {
+		ip := net.ParseIP(l.Paths[0].IP)
+		if ip == nil {
+			ip = net.IPv4zero
+		}
+		ns = append(ns, nics.Nic{Name: l.Key, Index: l.ID, IP: ip, Weight: 1})
+	}
+	prev := d.learned
+	if d.sched != nil {
+		current := d.sched.ExportLearning()
+		// Keep recent in-memory estimates when another WAN comes or goes.
+		prev.Links = append(append([]engine.LearnedLink{}, prev.Links...), current.Links...)
+		prev.Version = 1
+	}
+	d.sched = engine.NewScheduler(ns)
+	d.sched.SetAuto(true)
+	d.sched.ImportLearning(prev)
+	d.samples = make([]engine.KernelSample, len(ns))
+	d.scores = make([]engine.KernelScore, len(ns))
+	d.note("interfaces updated")
+}
+
+func (d *Controller) step(ctx context.Context) error {
+	now := time.Now()
+	if !now.Before(d.refresh) {
+		t, e := topology(d.c)
+		if e != nil {
+			return e
+		}
+		if e = routes(d.c, t, false); e != nil {
+			return e
+		}
+		d.updateTopology(t)
+		d.refresh = now.Add(6 * time.Second)
+	}
+	t := d.topo
+	check(ctx, d.c, t)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if e := counters(t); e != nil {
+		return e
+	}
+	source := d.counts.apply(t)
+	if d.results != nil {
+		select {
+		case m, open := <-d.results:
+			if !open {
+				d.results = nil
+				d.cancel()
+				d.note("measurement finished")
+			} else {
+				for _, l := range t.Links {
+					if l.Key == m.Key {
+						if m.Err != nil {
+							d.note(l.Name + ": " + m.Err.Error())
+						} else {
+							l.Base = m.Rate
+						}
+					}
+				}
+			}
+		default:
+		}
+	}
+	for i, l := range t.Links {
+		d.samples[i] = engine.KernelSample{Name: l.Key, Rate: l.Rate, Limit: l.Limit, Baseline: l.Base, RTT: l.Health[0].RTT, Live: l.Health[0].Live, Connections: l.Connections, NoCounts: source == ""}
+		l.Base = [2]float64{}
+	}
+	dt := time.Since(d.last)
+	if dt > 30*time.Second || d.results != nil {
+		dt = 0
+	}
+	d.last = time.Now()
+	d.sched.KernelScores(dt, d.samples, d.scores)
+	for i, l := range t.Links {
+		l.Score = d.scores[i]
+	}
+	if e := d.fw.sync(d.c, t); e != nil {
+		return e
+	}
+	if d.results == nil {
+		d.persist()
+	}
+	return d.status(source, "")
+}
+func (d *Controller) status(source, problem string) error {
+	type row struct {
+		Name, Device     string
+		Live, Live6      bool
+		RTT, Load        float64
+		Rate, Capacity   [2]float64
+		Bytes            [2]uint64
+		Connections, UDP int64
+		Share            int
+	}
+	rows := []row{}
+	for _, l := range d.topo.Links {
+		rows = append(rows, row{l.Name, l.Paths[0].Dev, l.Health[0].Live, l.Health[1].Live, float64(l.Health[0].RTT) / 1e6, l.Score.Load, l.Rate, l.Score.Capacity, l.Total, l.Connections, l.UDP, l.Share})
+	}
+	var cpu float64
+	if data, e := os.ReadFile("/proc/stat"); e == nil {
+		line, _, _ := strings.Cut(string(data), "\n")
+		values := strings.Fields(line)
+		var total, idle uint64
+		for i, s := range values[1:min(len(values), 9)] {
+			n, _ := strconv.ParseUint(s, 10, 64)
+			total += n
+			if i == 3 || i == 4 {
+				idle += n
+			}
+		}
+		if total > d.cpu && d.cpu != 0 {
+			cpu = 100 * (1 - float64(idle-d.idle)/float64(total-d.cpu))
+		}
+		d.cpu = total
+		d.idle = idle
+	}
+	var rss uint64
+	if b, e := os.ReadFile("/proc/self/statm"); e == nil {
+		if fields := strings.Fields(string(b)); len(fields) > 1 {
+			rss, _ = strconv.ParseUint(fields[1], 10, 64)
+			rss *= uint64(os.Getpagesize())
+		}
+	}
+	b, e := json.Marshal(map[string]any{
+		"running": true, "time": time.Now().Unix(), "links": rows, "cpu": cpu, "rss": rss,
+		"error": problem, "measuring": d.results != nil, "log": d.log,
+		"counts": source != "", "count_source": source, "manual": d.c.Manual,
+		"connlimit": d.fw.connlimit, "kernel_timeout": !d.fw.timeout,
+	})
+	if e != nil {
+		return e
+	}
+	return atomicWrite(runDir+"/status.json", b)
+}
+func (d *Controller) startMeasure(ctx context.Context) {
+	if d.c.Server == "" {
+		d.note("set a reference server first")
+		return
+	}
+	if d.results != nil || time.Since(d.measured) < 5*time.Minute {
+		d.note("measurement cooldown")
+		return
+	}
+	d.measured = time.Now()
+	ch := make(chan measurement, maxLinks)
+	sub, cancel := context.WithCancel(ctx)
+	d.cancel = cancel
+	d.results = ch
+	d.note("measurement started")
+	go measureAll(sub, d.topo, d.c.Server, ch)
+}
+
+func (d *Controller) cleanup() error {
+	os.Remove(runDir + "/status.json")
+	return errors.Join(d.fw.remove(), routes(d.c, Topology{}, true))
+}
+func run() error {
+	if e := os.MkdirAll(runDir, 0700); e != nil {
+		return e
+	}
+	lock, e := os.OpenFile(runDir+"/lock", os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
+	cleanup := len(os.Args) == 2 && os.Args[1] == "cleanup"
+	for n := 0; ; n++ {
+		e = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if e == nil {
+			break
+		}
+		if !cleanup || e != unix.EWOULDBLOCK || n >= 40 {
+			return e
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	d := Controller{}
+	if e = d.cleanup(); e != nil {
+		return e
+	}
+	if cleanup {
+		return nil
+	}
+	d.c, e = config()
+	if e != nil || !d.c.Enabled {
+		return e
+	}
+	defer d.cleanup()
+	d.learned = loadLearning()
+	if st, e := os.Stat(learnFile); e == nil && time.Since(st.ModTime()) >= 0 {
+		d.write = st.ModTime()
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer cancel()
+	ch := make(chan os.Signal, 4)
+	signal.Notify(ch, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2)
+	go d.counts.watch()
+	delay := 2 * time.Second
+	for ctx.Err() == nil {
+		if e = d.step(ctx); e != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			d.note(e.Error())
+			d.cleanup()
+			d.status("", e.Error())
+			d.refresh = time.Time{}
+			delay = min(30*time.Second, 2*delay)
+		} else {
+			delay = 2 * time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case s := <-ch:
+			switch s {
+			case syscall.SIGUSR1:
+				d.startMeasure(ctx)
+			case syscall.SIGUSR2:
+				d.reset()
+			case syscall.SIGHUP:
+				d.refresh = time.Time{}
+			}
+		case <-time.After(delay):
+		}
+	}
+	return nil
+}
+func main() {
+	runtime.GOMAXPROCS(min(2, runtime.NumCPU()))
+	debug.SetMemoryLimit(20 << 20)
+	if e := run(); e != nil {
+		fmt.Fprintln(os.Stderr, e)
+		os.Exit(1)
+	}
+}

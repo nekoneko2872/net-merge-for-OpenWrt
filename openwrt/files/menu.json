@@ -1,0 +1,8 @@
+{
+ "admin/network/net-merge": {
+  "title": "Net Merge",
+  "order": 65,
+  "action": { "type": "view", "path": "net-merge" },
+  "depends": { "acl": ["luci-app-net-merge"] }
+ }
+}

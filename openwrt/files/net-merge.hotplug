@@ -1,0 +1,7 @@
+#!/bin/sh
+case "$ACTION" in
+ ifup|ifdown|ifupdate)
+  [ -s /var/run/net-merge/status.json ] && ubus call service signal '{"name":"net-merge","instance":"controller","signal":1}' >/dev/null 2>&1
+ ;;
+esac
+exit 0
