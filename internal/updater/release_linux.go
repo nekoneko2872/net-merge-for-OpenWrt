@@ -24,9 +24,9 @@ const (
 	downloadBase = "https://github.com/" + repo + "/releases/download/"
 	keyName      = "net-merge-public.pem"
 	sumsName     = "SHA256SUMS"
-	// The existing v0.1.2 installer pins this signing key. Rotation requires
-	// an independently trusted update, not simply an asset from a new release.
-	keyPin = "3d6cc8218baebdcd92a8e76029719dc8b66d2962412f9e9a33fac31f8fd9a3e0"
+	// v0.1.3 establishes the LuCI update key through manual installation.
+	// Subsequent key rotations also require an independently trusted installer.
+	keyPin = "bf421770760679bc1c15db95d876cc8c20f9d69aea4c7bb4e17e21d60c852621"
 )
 
 var packageNames = []string{"luci-app-net-merge", "luci-i18n-net-merge-ja", "net-merge"}

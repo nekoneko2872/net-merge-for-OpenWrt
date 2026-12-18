@@ -4,16 +4,28 @@
 
 ## インストール
 
-配布している APK は OpenWrt SNAPSHOT の qualcommax/ipq807x（aarch64_cortex-a53）向けです。LuCI と firewall4 が入ったルーターに SSH でログインして、root で次の 1 行を実行してください。
+配布している APK は OpenWrt SNAPSHOT の qualcommax/ipq807x（aarch64_cortex-a53）向けです。LuCI と firewall4 が必要です。
+
+**v0.1.2以前からの移行は、今回だけ手動で行います。** v0.1.3でLuCIの更新機能を追加し、継続して使用する署名鍵に切り替えました。初回導入でも同じ手順を使います。
+
+ルーターにSSHでログインし、rootで次のコマンドを実行してください。この段階では空き容量、配布物の署名、依存関係を確認します。
 
 ```sh
-f=$(mktemp) && wget -O "$f" https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download/v0.1.2/install.sh && sh "$f"
+f=$(mktemp) &&
+wget -O "$f" https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download/v0.1.3/install.sh &&
+echo "8639697e5362c3d9c65d5501055c453c60422463779b7fb8ed24f09b93ff9521  $f" | sha256sum -c - &&
+sh "$f" --check
 ```
 
-[配布ファイル](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/tag/v0.1.2)のチェックサムと APK の署名を確認し、本体、LuCI 画面、日本語訳の 3 個だけを入れます。公開鍵はこのときだけ使います。空き容量は 4 MiB 強を見込んでください。
+「事前確認に合格しました」と表示されたら、同じSSHセッションで次を実行します。
+
+```sh
+sh "$f"
+```
+
+[v0.1.3の配布ファイル](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/tag/v0.1.3)から本体、LuCI画面、日本語訳の3個を導入します。必要な空き容量の目安はoverlayに5.25 MiB、/tmpに3 MiBです。既存の `/etc/config/net-merge` は設定ファイルとして扱われます。更新後にLuCIを再読み込みしてください。
 
 必要なパッケージが足りない場合は、導入前の確認で止まります。別の SNAPSHOT からカーネルモジュールを取り寄せることはありません。
-このリポジトリの `install.sh` に `--check` を付けると、空き容量、署名、必須依存を確認するだけで、APK はインストールしません。
 `kmod-nf-conntrack-netlink` と `kmod-nft-connlimit` は任意です。未導入でも Net Merge 自体は利用できます。
 
 ## 管理画面から更新（0.1.3 以降）
@@ -24,9 +36,9 @@ LuCI の「ネットワーク → Net Merge → ソフトウェア更新」で�
 - 通常の LuCI root 管理者は利用できます。独自ロールには閲覧用の `luci-app-net-merge` に加え、手動確認・更新用の `luci-app-net-merge-update` 書込権限が必要です。公開 URL やシェルコマンドを入力する機能はありません。
 - 対象は上記の qualcommax/ipq807x 版で、3 個の APK が同じ版で正常に導入済みの場合だけです。固定した公開鍵・APK 署名・SHA-256・署名済みパッケージ名/版/アーキテクチャ・空き容量・依存関係を確認します。確認した候補が変わった時、同じ版・旧版、鍵が変わった時、別のパッケージ変更が必要な時は導入しません。設定の `/etc/config/net-merge` は従来の conffile のままです。
 - 停電やインストールエラー時はロールバックを保証しません。LuCI の結果、`logread`、`apk query --from installed --fields name,version,status net-merge luci-app-net-merge luci-i18n-net-merge-ja` を確認してください。不揃い・破損は信頼する同じリリースの 3 APK で手動修復し、自動的な再インストールは行いません。
-- **最初の 1 回:** 公開版 v0.1.2 の管理画面・上記 v0.1.2 専用インストーラーにはこの機能がありません。パッチはルーターではなくソースに適用し、機能入りの 3 APK を自分で信頼する鍵でビルド・署名して手動導入するか、その版の公式署名済みリリースから手動で移行してください。テスト鍵をシステム全体で信頼したり `--allow-untrusted` を使う必要はありません。自作 APK の場合も、事前に検証した鍵だけを一時ディレクトリに置き、v0.1.2 用スクリプトと同じ `apk --keys-dir ... --repositories-file /dev/null --no-network --no-cache` の verify、add --simulate、add の順で対象の 3 個を指定します。
+- v0.1.3以降の公開鍵ファイル `net-merge-public.pem` のSHA-256は `bf421770760679bc1c15db95d876cc8c20f9d69aea4c7bb4e17e21d60c852621` です。インストーラーと更新機能は同じ値を照合し、検証した鍵を一時ディレクトリでだけ使用します。
 
-**配布する方へ:** 最新の正式リリース（ドラフト・プレリリースを除く）は `vX.Y.Z` タグとし、3 個の APK はすべて `X.Y.Z-rN` の共通バージョンと同じ対象向けで公開します。`net-merge-public.pem`（v0.1.2 と同じ鍵）、その鍵と 3 APK だけを記した `SHA256SUMS`（64 桁の小文字 SHA-256、半角スペース 2 個、ファイル名）、および GitHub 生成の各アセットの SHA-256 が必要です。鍵はリリースごとに生成せず、継続使用する秘密鍵で署名してください。鍵を変更した時は自動では信用せず、別経路で検証した版への手動移行が必要です。初回導入スクリプトを新しいタグに同梱する際は対象の版・ファイル名・鍵ピン・必要容量をその版の配布物に合わせて確認してください。
+**配布する方へ**　正式リリースは `vX.Y.Z` タグとし、3個のAPKを同じ対象向けに共通バージョン `X.Y.Z-rN` で公開します。v0.1.3から継続使用する鍵で署名してください。配布には `net-merge-public.pem`、その鍵と3個のAPKだけを記した `SHA256SUMS`（小文字のSHA-256、半角スペース2個、ファイル名）、GitHubが生成する各アセットのSHA-256が必要です。鍵の変更時は手動移行が必要です。版を更新するときは初回導入スクリプトのファイル名、鍵、必要容量と、上記コマンドのスクリプトのハッシュも確認してください。
 
 ## 最初の設定
 
