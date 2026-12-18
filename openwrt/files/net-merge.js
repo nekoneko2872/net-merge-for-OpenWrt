@@ -10,6 +10,11 @@
 const status = rpc.declare({ object: 'net-merge', method: 'status', reject: true });
 const measure = rpc.declare({ object: 'net-merge', method: 'measure', reject: true });
 const reset = rpc.declare({ object: 'net-merge', method: 'reset', reject: true });
+const updateStatus = rpc.declare({ object: 'net-merge', method: 'update_status', reject: true });
+const updateCheck = rpc.declare({ object: 'net-merge', method: 'update_check', reject: true });
+const updateInstall = rpc.declare({ object: 'net-merge', method: 'update_install', params: ['ticket'], reject: true });
+const canCall = rpc.declare({ object: 'session', method: 'access', params: ['scope', 'object', 'function'], expect: { access: false } });
+const readUpdate = () => updateStatus().catch(() => null);
 const rate = v => (v / 125000).toFixed(2) + ' Mbit/s';
 const size = v => (v / 1048576).toFixed(2) + ' MiB';
 const names = value => Array.isArray(value) ? value : String(value || '').trim().split(/\s+/).filter(Boolean);
@@ -64,9 +69,89 @@ function graph() {
 	};
 }
 
+function updatePanel(initial, grants) {
+	const labels = {
+		unknown: _('Not checked yet'), checking: _('Checking GitHub…'), ready: _('Update available'),
+		current: _('No newer stable release'), installing: _('Installing update…'),
+		installed: _('Update installed. Reload this page to use the new version.'),
+		error: _('Update failed')
+	};
+	const info = E('p', { role: 'status' }), versions = E('p'), last = E('p'), feedback = E('p', { role: 'status' });
+	let state = null, pending = false, reading = false, generation = 0;
+
+	function permitted(method) {
+		if (!state || !Object.hasOwn(labels, state.phase) || pending ||
+		    state.phase === 'checking' || state.phase === 'installing') return false;
+		if (method === 'update_check') return grants[0] === true;
+		return grants[1] === true && state.phase === 'ready' && typeof state.latest === 'string' &&
+			state.latest !== '' && typeof state.ticket === 'string' && state.ticket !== '';
+	}
+	function buttons() {
+		check.disabled = !permitted('update_check');
+		install.disabled = !permitted('update_install');
+	}
+	function draw(value) {
+		state = value;
+		set(info, state && Object.hasOwn(labels, state.phase) ?
+			labels[state.phase] + (state.phase === 'error' && state.error ? ': ' + state.error : '') :
+			_('Update status unavailable'));
+		set(versions, _('Installed: %s · Latest stable: %s').format(state?.installed || '—', state?.latest || '—'));
+		set(last, _('Last checked: %s').format(Number(state?.checked) > 0 ?
+			new Date(state.checked * 1000).toLocaleString() : '—'));
+		buttons();
+	}
+	async function refresh() {
+		if (reading || pending || document.hidden) return;
+		const before = generation;
+		reading = true;
+		try {
+			const value = await readUpdate();
+			if (before === generation) draw(value);
+		} finally { reading = false; }
+	}
+	async function run(method) {
+		if (!permitted(method)) return;
+		const installing = method === 'update_install', offered = state;
+		if (installing && !window.confirm(_('Install Net Merge %s now? Routing and access to LuCI may briefly be interrupted.').format(offered.latest))) return;
+		generation++;
+		pending = true;
+		buttons();
+		set(feedback, '');
+		try {
+			const result = await (installing ? updateInstall(offered.ticket) : updateCheck());
+			if (result?.ok === true) {
+				draw(Object.assign({}, offered, { phase: installing ? 'installing' : 'checking', ticket: '' }));
+			} else {
+				// Do not leave a stale release actionable, even if the next read fails.
+				draw(null);
+				set(feedback, result?.error === 'stale' ? _('This offer has changed. Check again before installing.') :
+					result?.error === 'busy' ? _('An update operation is already running.') : _('Could not start the update operation.'));
+			}
+		} catch (e) {
+			draw(null);
+			set(feedback, _('The router did not confirm the request. Check its status before retrying.'));
+		} finally {
+			pending = false;
+			buttons();
+			await refresh();
+		}
+	}
+	const check = E('button', { type: 'button', class: 'btn cbi-button', click: () => run('update_check') }, [_('Check now')]);
+	const install = E('button', { type: 'button', class: 'btn cbi-button cbi-button-action', click: () => run('update_install') }, [_('Install update')]);
+	draw(initial);
+	poll.add(refresh, 5);
+	return E('div', { class: 'cbi-section' }, [
+		E('h3', {}, [_('Software updates')]), info, versions, last,
+		E('p', {}, [_('GitHub is checked every 12 hours. Updates are only installed when you confirm.')]),
+		E('div', { class: 'cbi-section-actions' }, [check, ' ', install]), feedback
+	]);
+}
+
 return view.extend({
 	load() {
-		return Promise.all([uci.load('net-merge'), network.getNetworks(), status().catch(e => ({ fetch_error: e.message || _('Status unavailable') }))]);
+		return Promise.all([uci.load('net-merge'), network.getNetworks(), status().catch(e => ({ fetch_error: e.message || _('Status unavailable') })),
+			readUpdate(), Promise.all(['update_check', 'update_install'].map(method =>
+				canCall('ubus', 'net-merge', method).catch(() => false)))]);
 	},
 
 	render(data) {
@@ -313,7 +398,7 @@ return view.extend({
 		return m.render().then(node => {
 			update(data[2]);
 			poll.add(refresh, 2);
-			return E('div', {}, [panel, node]);
+			return E('div', {}, [panel, updatePanel(data[3], data[4]), node]);
 		});
 	},
 

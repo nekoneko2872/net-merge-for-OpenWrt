@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 	"net-merge/internal/engine"
 	"net-merge/internal/nics"
+	"net-merge/internal/updater"
 )
 
 type Controller struct {
@@ -389,7 +390,17 @@ func run() error {
 func main() {
 	runtime.GOMAXPROCS(min(2, runtime.NumCPU()))
 	debug.SetMemoryLimit(20 << 20)
-	if e := run(); e != nil {
+	var e error
+	if len(os.Args) > 1 && strings.HasPrefix(os.Args[1], "update-") {
+		if len(os.Args) != 2 {
+			e = errors.New("unexpected arguments to updater")
+		} else {
+			e = updater.Command(os.Args[1])
+		}
+	} else {
+		e = run()
+	}
+	if e != nil {
 		fmt.Fprintln(os.Stderr, e)
 		os.Exit(1)
 	}

@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=net-merge
-PKG_VERSION:=0.1.2
+PKG_VERSION:=0.1.3
 PKG_RELEASE:=1
 PKG_LICENSE:=Apache-2.0 AND MIT
 PKG_LICENSE_FILES:=LICENSE licenses/net-merge-MIT
@@ -17,7 +17,7 @@ define Package/net-merge
   CATEGORY:=Network
   TITLE:=Net Merge kernel multi-WAN controller
   URL:=https://github.com/nekoneko2872/net-merge-for-OpenWrt
-  DEPENDS:=+nftables-json +kmod-nft-core +kmod-nf-conntrack +netifd +rpcd +procd +ubus +uci +jsonfilter
+  DEPENDS:=+nftables-json +kmod-nft-core +kmod-nf-conntrack +netifd +rpcd +procd +ubus +uci +jsonfilter +uclient-fetch +ca-bundle
 endef
 
 define Package/net-merge/conffiles
@@ -53,9 +53,13 @@ endef
 
 define Package/net-merge/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/init.d $(1)/etc/net-merge $(1)/etc/hotplug.d/iface $(1)/usr/libexec/rpcd $(1)/usr/share/licenses/net-merge
+	$(INSTALL_DIR) $(1)/usr/share/net-merge
+	printf '%s\n' '$(PKG_VERSION)-r$(PKG_RELEASE)' > $(1)/usr/share/net-merge/package-version
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/net-merge $(1)/usr/sbin/net-merge
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/files/net-merge.config $(1)/etc/config/net-merge
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/files/net-merge.init $(1)/etc/init.d/net-merge
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/files/net-merge-update.init $(1)/etc/init.d/net-merge-update
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/files/net-merge-update-timer $(1)/usr/libexec/net-merge-update-timer
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/files/net-merge.rpc $(1)/usr/libexec/rpcd/net-merge
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/files/net-merge.hotplug $(1)/etc/hotplug.d/iface/95-net-merge
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/LICENSE $(1)/usr/share/licenses/net-merge/LICENSE
@@ -64,7 +68,14 @@ endef
 
 define Package/net-merge/postinst
 #!/bin/sh
-[ -n "$$IPKG_INSTROOT" ] || /etc/init.d/rpcd reload
+if [ -z "$$IPKG_INSTROOT" ]; then
+	# OpenWrt skips newly added disabled init scripts on package upgrade.
+	# Enable the timer on first migration only; respect later manual disable.
+	if [ ! -e /etc/net-merge/.update-timer-initialized ]; then
+		/etc/init.d/net-merge-update enable && /etc/init.d/net-merge-update start && touch /etc/net-merge/.update-timer-initialized || exit 1
+	fi
+	/etc/init.d/rpcd reload
+fi
 exit 0
 endef
 

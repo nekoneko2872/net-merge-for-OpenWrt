@@ -1,8 +1,21 @@
 #!/bin/sh
 case "$1" in
- list) echo '{"status":{},"measure":{},"reset":{}}' ;;
+ list) echo '{"status":{},"measure":{},"reset":{},"update_status":{},"update_check":{},"update_install":{"ticket":""}}' ;;
  call)
   case "$2" in
+   update_status)
+    state=/var/run/net-merge-update/status.json
+    if [ -s "$state" ]; then
+     cached="$(cat "$state")" || exit 1
+     case "$cached" in
+      *'"phase":"checking"'*|*'"phase":"installing"'*) exec /usr/sbin/net-merge update-active-status ;;
+      *) printf '%s\n' "$cached" ;;
+     esac
+    else echo '{"phase":"unknown"}'; fi
+    ;;
+   update_check) exec /usr/sbin/net-merge update-check ;;
+   # Pass JSON on stdin. Never interpolate any request field into a shell command.
+   update_install) exec /usr/sbin/net-merge update-install ;;
    status)
     state=/var/run/net-merge/status.json
     stamp=

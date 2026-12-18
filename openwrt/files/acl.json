@@ -2,12 +2,18 @@
  "luci-app-net-merge": {
   "description": "Manage Net Merge",
   "read": {
-   "ubus": { "net-merge": ["status"], "network.interface": ["dump"] },
+   "ubus": { "net-merge": ["status", "update_status"], "network.interface": ["dump"] },
    "uci": ["net-merge"]
   },
   "write": {
    "ubus": { "net-merge": ["measure", "reset"] },
    "uci": ["net-merge"]
+  }
+ },
+ "luci-app-net-merge-update": {
+  "description": "Check for and install signed Net Merge updates",
+  "write": {
+   "ubus": { "net-merge": ["update_check", "update_install"], "session": ["access"] }
   }
  }
 }

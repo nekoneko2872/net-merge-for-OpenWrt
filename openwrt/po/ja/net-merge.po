@@ -279,3 +279,60 @@ msgstr "測定の通信量は最大 %s MiB（%s回線の合計）です。別途
 
 msgid "Up to 16 MiB per measured WAN, plus protocol overhead."
 msgstr "測定1回で対象WANごとに最大16 MiBを使用します。別途、通信制御分がかかります。"
+
+msgid "Not checked yet"
+msgstr "まだ確認していません"
+
+msgid "Checking GitHub…"
+msgstr "GitHubで最新版を確認中…"
+
+msgid "Update available"
+msgstr "新しいバージョンがあります"
+
+msgid "No newer stable release"
+msgstr "新しい安定版はありません"
+
+msgid "Installing update…"
+msgstr "更新をインストール中…"
+
+msgid "Update installed. Reload this page to use the new version."
+msgstr "更新が完了しました。ページを再読み込みすると新版の画面に切り替わります。"
+
+msgid "Update failed"
+msgstr "更新処理に失敗しました"
+
+msgid "Update status unavailable"
+msgstr "更新状況を取得できません"
+
+msgid "Installed: %s · Latest stable: %s"
+msgstr "インストール済み：%s ／ 最新の安定版：%s"
+
+msgid "Last checked: %s"
+msgstr "最終確認：%s"
+
+msgid "Install Net Merge %s now? Routing and access to LuCI may briefly be interrupted."
+msgstr "Net Merge %s をインストールしますか？ 通信やLuCIへの接続が一時的に途切れる場合があります。"
+
+msgid "This offer has changed. Check again before installing."
+msgstr "更新候補が変わりました。「今すぐ確認」で最新版を確認し直してください。"
+
+msgid "An update operation is already running."
+msgstr "別の更新処理を実行中です。"
+
+msgid "Could not start the update operation."
+msgstr "更新処理を開始できませんでした。"
+
+msgid "The router did not confirm the request. Check its status before retrying."
+msgstr "ルーターから応答がありません。再試行する前に更新状況を確認してください。"
+
+msgid "Check now"
+msgstr "今すぐ確認"
+
+msgid "Install update"
+msgstr "更新をインストール"
+
+msgid "Software updates"
+msgstr "ソフトウェア更新"
+
+msgid "GitHub is checked every 12 hours. Updates are only installed when you confirm."
+msgstr "12時間ごとにGitHubで最新版を確認します。自動インストールはしません。"

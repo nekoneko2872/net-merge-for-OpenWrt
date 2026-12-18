@@ -1,0 +1,9 @@
+#!/bin/sh
+# No LuCI session or active WAN-balancing controller is needed. This code
+# never enters the install path. Local status and timers live in tmpfs.
+sleep 45
+while :; do
+	seconds=$(/usr/sbin/net-merge update-periodic) || seconds=900
+	case "$seconds" in ''|*[!0-9]*) seconds=900 ;; esac
+	sleep "$seconds"
+done
