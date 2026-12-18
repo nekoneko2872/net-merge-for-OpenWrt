@@ -71,7 +71,8 @@ func (d *Controller) persist() {
 			}
 			changed := true
 			for _, old := range d.learned.Links {
-				if a.Name == old.Name && now.Sub(old.Updated) < 18*time.Hour && math.Abs(old.Capacity[0][i]-b) < b*.15 {
+				same := a.Name == old.Name || a.Profile != "" && a.Profile == old.Profile
+				if same && now.Sub(old.Updated) < 18*time.Hour && math.Abs(old.Capacity[0][i]-b) < b*.15 {
 					changed = false
 				}
 			}
@@ -131,7 +132,11 @@ func (d *Controller) updateTopology(t Topology) {
 		if ip == nil {
 			ip = net.IPv4zero
 		}
-		ns = append(ns, nics.Nic{Name: l.Key, Index: l.ID, IP: ip, Weight: 1})
+		n := nics.Nic{Name: l.Key, Index: l.ID, IP: ip, Weight: 1}
+		if l.Profile != "" {
+			n.LearningProfile = fmt.Sprintf("%d/%s/%s", l.ID, l.Name, l.Profile)
+		}
+		ns = append(ns, n)
 	}
 	prev := d.learned
 	if d.sched != nil {
@@ -162,12 +167,17 @@ func (d *Controller) step(ctx context.Context) error {
 		d.refresh = now.Add(6 * time.Second)
 	}
 	t := d.topo
+	lost, e := counters(t)
+	if e != nil {
+		return e
+	}
+	if lost {
+		d.refresh = time.Time{}
+		d.note("uplink disconnected; refreshing routes")
+	}
 	check(ctx, d.c, t)
 	if ctx.Err() != nil {
 		return ctx.Err()
-	}
-	if e := counters(t); e != nil {
-		return e
 	}
 	source := d.counts.apply(t)
 	if d.results != nil {
@@ -220,11 +230,11 @@ func (d *Controller) status(source, problem string) error {
 		Rate, Capacity   [2]float64
 		Bytes            [2]uint64
 		Connections, UDP int64
-		Share            int
+		Share, GameShare int
 	}
 	rows := []row{}
 	for _, l := range d.topo.Links {
-		rows = append(rows, row{l.Name, l.Paths[0].Dev, l.Health[0].Live, l.Health[1].Live, float64(l.Health[0].RTT) / 1e6, l.Score.Load, l.Rate, l.Score.Capacity, l.Total, l.Connections, l.UDP, l.Share})
+		rows = append(rows, row{l.Name, l.Paths[0].Dev, l.Health[0].Live, l.Health[1].Live, float64(l.Health[0].RTT) / 1e6, l.Score.Load, l.Rate, l.Score.Capacity, l.Total, l.Connections, l.UDP, l.Share, l.GameShare})
 	}
 	var cpu float64
 	if data, e := os.ReadFile("/proc/stat"); e == nil {
@@ -251,8 +261,12 @@ func (d *Controller) status(source, problem string) error {
 			rss *= uint64(os.Getpagesize())
 		}
 	}
+	n := measurementCount(d.topo)
 	b, e := json.Marshal(map[string]any{
-		"running": true, "time": time.Now().Unix(), "links": rows, "cpu": cpu, "rss": rss,
+		"measure_count": n, "measure_ready": d.c.Server != "" && n > 0,
+		"measure_cooldown": max(0, int(math.Ceil(d.measureCooldown().Seconds()))),
+		"game":             d.c.Game,
+		"running":          true, "time": time.Now().Unix(), "links": rows, "cpu": cpu, "rss": rss,
 		"error": problem, "measuring": d.results != nil, "log": d.log,
 		"counts": source != "", "count_source": source, "manual": d.c.Manual,
 		"connlimit": d.fw.connlimit, "kernel_timeout": !d.fw.timeout,
@@ -262,12 +276,20 @@ func (d *Controller) status(source, problem string) error {
 	}
 	return atomicWrite(runDir+"/status.json", b)
 }
+func (d *Controller) measureCooldown() time.Duration {
+	return 5*time.Minute - time.Since(d.measured)
+}
+
 func (d *Controller) startMeasure(ctx context.Context) {
 	if d.c.Server == "" {
 		d.note("set a reference server first")
 		return
 	}
-	if d.results != nil || time.Since(d.measured) < 5*time.Minute {
+	if measurementCount(d.topo) == 0 {
+		d.note("no eligible IPv4 uplink for measurement")
+		return
+	}
+	if d.results != nil || d.measureCooldown() > 0 {
 		d.note("measurement cooldown")
 		return
 	}
@@ -277,7 +299,15 @@ func (d *Controller) startMeasure(ctx context.Context) {
 	d.cancel = cancel
 	d.results = ch
 	d.note("measurement started")
-	go measureAll(sub, d.topo, d.c.Server, ch)
+	// The loop can invalidate paths as devices unplug; do not share mutable
+	// Link records with the measurement goroutine.
+	var selection Topology
+	for _, l := range d.topo.Links {
+		if measureEligible(l) {
+			selection.Links = append(selection.Links, &Link{Policy: l.Policy, Key: l.Key, Paths: l.Paths})
+		}
+	}
+	go measureAll(sub, selection, d.c.Server, ch)
 }
 
 func (d *Controller) cleanup() error {

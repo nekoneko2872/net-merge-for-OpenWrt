@@ -49,12 +49,6 @@ msgstr "自動"
 msgid "Manual"
 msgstr "手動"
 
-msgid "LAN networks"
-msgstr "LANネットワーク"
-
-msgid "Space-separated logical networks. Configure WAN interfaces and masquerading in OpenWrt first."
-msgstr "論理ネットワーク名を空白で区切って指定します。先にOpenWrtでWANとマスカレードを設定してください。"
-
 msgid "IPv4 TCP probe"
 msgstr "IPv4 TCP疎通確認先"
 
@@ -87,12 +81,6 @@ msgstr "手動のHTTP測定で、回線ごとに上下各最大8 MiBを転送し
 
 msgid "WAN interfaces"
 msgstr "WANインターフェース"
-
-msgid "Lower priority numbers are preferred. Set a limit to 0 for unlimited. Limits use packet policing."
-msgstr "優先順位は小さい数値を優先します。速度制限は0で無制限です。上限を超えたパケットを破棄します。"
-
-msgid "Network"
-msgstr "ネットワーク"
 
 msgid "IPv6 network"
 msgstr "IPv6ネットワーク"
@@ -154,9 +142,6 @@ msgstr "送信量"
 msgid "Estimated down / up"
 msgstr "推定速度 下り / 上り"
 
-msgid "New flows"
-msgstr "新規接続の割合"
-
 msgid "Measure baseline"
 msgstr "基準速度を測定"
 
@@ -204,3 +189,93 @@ msgstr "切断"
 
 msgid "Applying settings…"
 msgstr "設定を適用中…"
+
+msgid "Status unavailable"
+msgstr "状態を取得できません"
+
+msgid "Interface up"
+msgstr "インターフェース有効"
+
+msgid "Interface down"
+msgstr "インターフェース停止"
+
+msgid "Client networks (LAN)"
+msgstr "端末側ネットワーク（LAN）"
+
+msgid "Choose the OpenWrt networks for your clients. LAN ports and Wi-Fi on the same bridge only need one network."
+msgstr "端末が接続するOpenWrtネットワークを選びます。同じブリッジ上のLANポートとWi-Fiは1つで指定できます。"
+
+msgid "Choose at least one client network."
+msgstr "端末側ネットワークを1つ以上選んでください。"
+
+msgid "Client networks and WANs must not use the same network or device."
+msgstr "端末側とWANに同じネットワークやデバイスは指定できません。"
+
+msgid "Devices using Game Mode"
+msgstr "ゲームモードを使う端末"
+
+msgid "Optional: local IPv4 addresses. Leave empty to prioritize eligible UDP from all clients."
+msgstr "任意：端末のLAN内IPv4アドレス。空欄にすると全端末の対象UDP通信を優先します。"
+
+msgid "Enter at most 32 device addresses."
+msgstr "端末アドレスは32件まで入力できます。"
+
+msgid "Use the same priority to share new connections. For a backup WAN, use a higher number (e.g. main 1, backup 2). Limits drop packets above the cap; 0 means unlimited."
+msgstr "新しい接続を分散するには優先順位を同じにします。予備回線は数字を大きくします（主回線1、予備2など）。上限を超えたパケットは破棄します。0は無制限です。"
+
+msgid "Upstream network (WAN)"
+msgstr "上流ネットワーク（WAN）"
+
+msgid "Choose a WAN"
+msgstr "WANを選択"
+
+msgid "Choose an existing WAN network."
+msgstr "既存のWANネットワークを選んでください。"
+
+msgid "Include in active speed tests"
+msgstr "速度の実測対象に含める"
+
+msgid "Planned share of new IPv4 flows"
+msgstr "新規IPv4接続の配分予定"
+
+msgid "Request sent. Check the status and log for the result."
+msgstr "要求を送信しました。結果は状態欄とログで確認できます。"
+
+msgid "Could not send request."
+msgstr "要求を送信できませんでした。"
+
+msgid "Reset learned speed estimates for all WANs? Network settings will be kept."
+msgstr "全WANの速度の学習結果を消去しますか？ネットワーク設定は変わりません。"
+
+msgid "The planned IPv4 share is not measured traffic. IPv6 uses source prefixes."
+msgstr "IPv4の配分は予定値で、実測の通信量ではありません。IPv6は送信元プレフィックス別に振り分けます。"
+
+msgid "Disabled in settings"
+msgstr "設定で無効"
+
+msgid "Waiting for first status update"
+msgstr "初回の状態更新を待機中"
+
+msgid "Status update interrupted"
+msgstr "状態の更新が途絶えています"
+
+msgid "Last update: %s"
+msgstr "最終更新：%s"
+
+msgid "Game Mode: eligible IPv4 UDP prefers %s."
+msgstr "ゲームモード：対象のIPv4 UDP通信は %s を優先。"
+
+msgid "Game Mode: no preferred WAN."
+msgstr "ゲームモード：優先するWANはありません。"
+
+msgid "Set a reference server and include a WAN with an IPv4 path to measure."
+msgstr "測定サーバーを設定し、IPv4経路があるWANを測定対象に含めてください。"
+
+msgid "Next measurement in %s s."
+msgstr "次の測定まであと %s 秒。"
+
+msgid "Up to %s MiB across %s WAN(s), plus protocol overhead."
+msgstr "測定の通信量は最大 %s MiB（%s回線の合計）です。別途、通信制御分がかかります。"
+
+msgid "Up to 16 MiB per measured WAN, plus protocol overhead."
+msgstr "測定1回で対象WANごとに最大16 MiBを使用します。別途、通信制御分がかかります。"

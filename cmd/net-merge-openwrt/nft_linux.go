@@ -98,10 +98,22 @@ func choices(c Config, t Topology) string {
 	split := shares(c, t, false)
 	for i, l := range t.Links {
 		l.Share = split[i]
+		l.GameShare = 0
 	}
 	fmt.Fprintln(&b, "flush chain", table, "select4")
 	if c.Game {
-		fmt.Fprintf(&b, "add rule %s select4 meta l4proto udp %s return\n", table, picker(t, shares(c, t, true)))
+		game := shares(c, t, true)
+		for i, l := range t.Links {
+			l.GameShare = game[i]
+		}
+		pick := picker(t, game)
+		if pick != "return" {
+			client := ""
+			if len(c.GameClients) > 0 {
+				client = "ip saddr { " + strings.Join(c.GameClients, ", ") + " } "
+			}
+			fmt.Fprintf(&b, "add rule %s select4 %smeta l4proto udp %s return\n", table, client, pick)
+		}
 	}
 	fmt.Fprintf(&b, "add rule %s select4 %s\n", table, picker(t, split))
 	return b.String()

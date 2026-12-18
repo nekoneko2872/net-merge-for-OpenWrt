@@ -1,12 +1,48 @@
 #!/bin/sh
 set -eu
 
+check_free_space() {
+	path=$1
+	needed=$2
+	available=$(LC_ALL=C df -Pk "$path" | awk 'END {print $4}')
+	case "$available" in
+		''|*[!0-9]*) printf '空き容量を確認できません: %s\n' "$path" >&2; return 1 ;;
+	esac
+	printf '%s: 空き %s KiB / 目安 %s KiB\n' "$path" "$available" "$needed"
+	if [ "$available" -lt "$needed" ]; then
+		printf '空き容量不足: %s（あと %s KiB が必要）\n' "$path" "$((needed - available))" >&2
+		return 1
+	fi
+}
+
+report_optional() {
+	if ! apk info -e kmod-nf-conntrack-netlink >/dev/null 2>&1; then
+		echo '任意: conntrack netlink 未導入。接続数は /proc からの取得を試みます。'
+	fi
+	if ! apk info -e kmod-nft-connlimit >/dev/null 2>&1; then
+		echo '任意: nft connlimit 未導入。UDP 上限は接続数を取得できる場合のみ定期確認します。'
+	fi
+}
+
 install_net_merge() {
+	check_only=0
+	case "${1:-}" in
+		'') ;;
+		--check) check_only=1 ;;
+		*) echo '使い方: sh install.sh [--check]' >&2; return 2 ;;
+	esac
+	[ "$#" -le 1 ] || { echo '使い方: sh install.sh [--check]' >&2; return 2; }
 	[ "$(id -u)" = 0 ] || { echo 'root で実行してください。' >&2; return 1; }
 	grep -qx 'aarch64_cortex-a53' /etc/apk/arch || {
 		echo 'この APK は aarch64_cortex-a53 用です。' >&2
 		return 1
 	}
+	# Leave headroom over the released APKs' payload and download sizes.
+	overlay=/
+	[ ! -d /overlay/upper ] || overlay=/overlay
+	check_free_space /tmp 2048
+	check_free_space "$overlay" 4608
+	report_optional
 	umask 077
 	tmp=$(mktemp -d /tmp/net-merge.XXXXXX)
 	trap 'rm -rf "$tmp"' EXIT
@@ -28,9 +64,16 @@ install_net_merge() {
 	# dependencies against a different SNAPSHOT or a cached feed.
 	set -- --keys-dir "$tmp/keys" --repositories-file /dev/null --no-network --no-cache
 	apk "$@" verify ./*.apk
-	apk "$@" add --simulate ./*.apk
+	if ! apk "$@" add --simulate ./*.apk; then
+		echo '必須依存または既存パッケージを確認してください（詳細は上の APK 出力）。' >&2
+		return 1
+	fi
+	if [ "$check_only" = 1 ]; then
+		echo '事前確認に合格しました。インストールは行っていません。'
+		return 0
+	fi
 	apk "$@" add ./*.apk
 	echo '導入しました。LuCI の「ネットワーク → Net Merge」を開いてください。'
 }
 
-install_net_merge
+install_net_merge "$@"

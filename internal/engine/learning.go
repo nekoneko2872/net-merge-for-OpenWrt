@@ -5,10 +5,12 @@ import (
 	"time"
 )
 
-// Learned bandwidth can survive a restart only while the adapter's address is
-// unchanged and the saved cache is recent. Destination/workload history stays in RAM.
+// Learned bandwidth can survive a restart while the saved cache is recent.
+// By default the address must match. An explicit profile also permits reuse
+// after DHCP or tethering changes the address. Workload history stays in RAM.
 type LearnedLink struct {
 	Name       string `json:"name"`
+	Profile    string `json:"profile,omitempty"`
 	IPv4, IPv6 string
 	Updated    time.Time     `json:"updated"`
 	Capacity   [2][2]float64 `json:"capacity"`
@@ -25,7 +27,7 @@ func (s *Scheduler) ExportLearning() LearnedBandwidth {
 	result := LearnedBandwidth{Version: 1, Links: []LearnedLink{}}
 	for _, sl := range s.slots {
 		if sl.present {
-			result.Links = append(result.Links, LearnedLink{Name: sl.Name, IPv4: sl.ip(Fam4).String(), IPv6: sl.ip(Fam6).String(), Updated: s.now(), Capacity: sl.bandwidth, Samples: sl.bandwidthSamples})
+			result.Links = append(result.Links, LearnedLink{Name: sl.Name, Profile: sl.learnProfile, IPv4: sl.ip(Fam4).String(), IPv6: sl.ip(Fam6).String(), Updated: s.now(), Capacity: sl.bandwidth, Samples: sl.bandwidthSamples})
 		}
 	}
 	return result
@@ -42,7 +44,11 @@ func (s *Scheduler) ImportLearning(saved LearnedBandwidth) {
 			continue
 		}
 		for _, sl := range s.slots {
-			if !sl.present || sl.Name != entry.Name {
+			if !sl.present {
+				continue
+			}
+			sameProfile := sl.learnProfile != "" && sl.learnProfile == entry.Profile
+			if !sameProfile && (sl.Name != entry.Name || entry.Profile != "") {
 				continue
 			}
 			for _, f := range []Family{Fam4, Fam6} {
@@ -50,13 +56,18 @@ func (s *Scheduler) ImportLearning(saved LearnedBandwidth) {
 				if f == Fam6 {
 					address = entry.IPv6
 				}
-				if sl.ip(f) == nil || sl.ip(f).String() != address {
+				sameAddress := sl.ip(f) != nil && sl.ip(f).String() == address
+				if !sameAddress && !sameProfile {
 					continue
 				}
 				for d, c := range entry.Capacity[f] {
 					if c > 0 && c <= 1e6*bytesPerMbit && !math.IsNaN(c) && !math.IsInf(c, 0) {
 						sl.bandwidth[f][d] = c
-						sl.bandwidthSamples[f][d] = entry.Samples[f][d]
+						samples := entry.Samples[f][d]
+						if !sameAddress {
+							samples = min(samples, 1)
+						}
+						sl.bandwidthSamples[f][d] = samples
 					}
 				}
 			}

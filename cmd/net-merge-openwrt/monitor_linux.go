@@ -79,10 +79,10 @@ func check(ctx context.Context, c Config, t Topology) {
 	group.Wait()
 }
 
-func counters(t Topology) error {
+func counters(t Topology) (bool, error) {
 	data, e := os.ReadFile("/proc/net/dev")
 	if e != nil {
-		return e
+		return false, e
 	}
 	devs := map[string][2]uint64{}
 	for _, line := range strings.Split(string(data), "\n") {
@@ -98,16 +98,25 @@ func counters(t Topology) error {
 		tx, _ := strconv.ParseUint(fields[8], 10, 64)
 		devs[strings.TrimSpace(dev)] = [2]uint64{rx, tx}
 	}
-	now := time.Now()
+	return sampleCounters(t, devs, time.Now()), nil
+}
+
+// An uplink can unplug between the netifd dump and this sysfs sample.
+// Withdraw only the missing path instead of tearing down healthy WANs.
+func sampleCounters(t Topology, devs map[string][2]uint64, now time.Time) (lost bool) {
 	for _, l := range t.Links {
 		totals := [2]uint64{}
 		for f, p := range l.Paths {
-			if p.Index == 0 || f == 1 && p.Dev == l.Paths[0].Dev {
+			if p.Index == 0 || f == 1 && l.Paths[0].Index != 0 && p.Dev == l.Paths[0].Dev {
 				continue
 			}
 			b, ok := devs[p.Dev]
 			if !ok {
-				return fmt.Errorf("device disappeared: %s", p.Dev)
+				l.Paths[f] = Path{}
+				l.Health[f] = Health{}
+				l.Sampled = time.Time{}
+				lost = true
+				continue
 			}
 			totals[0] += b[0]
 			totals[1] += b[1]
@@ -122,7 +131,7 @@ func counters(t Topology) error {
 		l.Total = totals
 		l.Sampled = now
 	}
-	return nil
+	return lost
 }
 
 // Optional, administrator-provided HTTP reference server. One transfer at a
@@ -183,11 +192,23 @@ func measure(ctx context.Context, p Path, mark uint32, server string, up bool, b
 	}
 	return referenceSize / time.Since(start).Seconds(), nil
 }
+func measureEligible(l *Link) bool { return l.Measure && l.Paths[0].Index != 0 }
+
+func measurementCount(t Topology) int {
+	n := 0
+	for _, l := range t.Links {
+		if measureEligible(l) {
+			n++
+		}
+	}
+	return n
+}
+
 func measureAll(ctx context.Context, t Topology, server string, results chan<- measurement) {
 	defer close(results)
 	buf := make([]byte, 32<<10)
 	for _, l := range t.Links {
-		if l.Paths[0].Index == 0 || ctx.Err() != nil {
+		if !measureEligible(l) || ctx.Err() != nil {
 			continue
 		}
 		m := measurement{Key: l.Key}

@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,7 +30,7 @@ const protocol = 197
 type Config struct {
 	Enabled, Manual, Game, Pause, IPv6, Failover bool
 	Interval, Misses, MTU, UDPMax, UDPTimeout    int
-	LAN                                          []string
+	LAN, GameClients                             []string
 	Probe, Alternate, Probe6, Server             string
 	WAN                                          []Policy
 }
@@ -37,6 +38,7 @@ type Policy struct {
 	ID                       int
 	Name, V6, Profile, Probe string
 	Weight, Priority         int
+	Measure                  bool
 	Limit                    [2]float64
 }
 
@@ -75,7 +77,7 @@ type Link struct {
 	Sampled          time.Time
 	Score            engine.KernelScore
 	Connections, UDP int64
-	Share            int
+	Share, GameShare int
 }
 type Health struct {
 	Live       bool
@@ -150,6 +152,19 @@ func parseConfig(values map[string]options) (c Config, err error) {
 	flag := func(k string, d int) bool { return read(g, k, d, 0, 1) == 1 }
 	c.Enabled = flag("enabled", 0)
 	c.Game = flag("game", 0)
+	c.GameClients = strings.Fields(g.str("game_clients", ""))
+	if len(c.GameClients) > 32 {
+		return c, errors.New("at most 32 game client addresses")
+	}
+	for i, raw := range c.GameClients {
+		ip, e := netip.ParseAddr(raw)
+		if e != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
+			return c, fmt.Errorf("invalid game client IPv4 address: %s", raw)
+		}
+		c.GameClients[i] = ip.String()
+	}
+	sort.Strings(c.GameClients)
+	c.GameClients = slices.Compact(c.GameClients)
 	c.Pause = flag("auto_pause", 0)
 	c.IPv6 = flag("ipv6", 0)
 	c.Failover = flag("failover", 1)
@@ -193,6 +208,7 @@ func parseConfig(values map[string]options) (c Config, err error) {
 		for d, k := range []string{"down", "up"} {
 			p.Limit[d] = float64(read(o, k, 0, 0, 100000)) * 125000
 		}
+		p.Measure = read(o, "measure", 1, 0, 1) == 1
 		ids[p.ID] = true
 		names[p.Name] = true
 		c.WAN = append(c.WAN, p)

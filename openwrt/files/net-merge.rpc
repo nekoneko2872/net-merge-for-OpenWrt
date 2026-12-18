@@ -5,13 +5,29 @@ case "$1" in
   case "$2" in
    status)
     state=/var/run/net-merge/status.json
+    stamp=
     if [ -s "$state" ]; then
      stamp="$(jsonfilter -i "$state" -e '@.time' 2>/dev/null)"
-     if [ -n "$stamp" ] && [ $(( $(date +%s) - stamp )) -le 45 ]; then
-      cat "$state" && exit 0
+     case "$stamp" in
+      ''|*[!0-9]*) stamp= ;;
+      *) if [ "$(( $(date +%s) - stamp ))" -le 45 ]; then
+          cat "$state" && exit 0
+         fi ;;
+     esac
+    fi
+    service_state=unknown
+    if enabled="$(uci -q get net-merge.main.enabled 2>/dev/null)"; then
+     if [ "$enabled" = 0 ]; then
+      service_state=disabled
+     elif service="$(ubus call service list '{"name":"net-merge"}' 2>/dev/null)"; then
+      running="$(printf '%s' "$service" | jsonfilter -e '@["net-merge"].instances.controller.running' 2>/dev/null)"
+      case "$running" in
+       true) if [ -n "$stamp" ]; then service_state=stale; else service_state=starting; fi ;;
+       false|'') service_state=stopped ;;
+      esac
      fi
     fi
-    echo '{"running":false,"links":[]}'
+    printf '{"running":false,"links":[],"service_state":"%s","time":%s}\n' "$service_state" "${stamp:-0}"
     ;;
    measure|reset)
     case "$2" in

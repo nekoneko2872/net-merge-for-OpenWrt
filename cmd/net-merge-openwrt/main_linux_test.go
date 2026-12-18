@@ -6,6 +6,7 @@ import (
 	"net-merge/internal/engine"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProcCounts(t *testing.T) {
@@ -126,5 +127,77 @@ func TestPreserveForeignRule(t *testing.T) {
 	r.Protocol = 0
 	if ours(*r) {
 		t.Fatal("foreign rule")
+	}
+}
+
+func TestMissingDeviceDoesNotWithdrawHealthyUplink(t *testing.T) {
+	now := time.Now()
+	makeLink := func(slot int, device string) *Link {
+		return &Link{
+			Policy: Policy{ID: slot, Priority: 1, Weight: 1},
+			Paths:  [2]Path{{Dev: device, Index: slot}},
+			Health: [2]Health{{Live: true}},
+			Total:  [2]uint64{1000, 500}, Sampled: now.Add(-time.Second),
+		}
+	}
+	fiber, usb := makeLink(1, "fiber"), makeLink(2, "usb")
+	usb.Paths[1], usb.Health[1] = Path{Dev: "usb", Index: 2}, Health{Live: true}
+	top := Topology{Links: []*Link{fiber, usb}}
+	if !sampleCounters(top, map[string][2]uint64{"fiber": {1200, 600}}, now) {
+		t.Fatal("missing USB device did not trigger a refresh")
+	}
+	if usb.Health[0].Live || usb.Health[1].Live || usb.Paths[0].Index != 0 || usb.Paths[1].Index != 0 {
+		t.Fatal("missing USB paths still eligible")
+	}
+	if !fiber.Health[0].Live || fiber.Rate != ([2]float64{200, 100}) {
+		t.Fatal("healthy WAN's health and samples were not retained", fiber)
+	}
+	c := Config{Manual: true, Failover: true}
+	if w := shares(c, top, false); w[0] != bucketCount || w[1] != 0 {
+		t.Fatal("healthy WAN does not carry all new flows", w)
+	}
+}
+
+func TestUplinkMeasurementSelection(t *testing.T) {
+	vals := map[string]options{
+		"main": {".type": "global"},
+		"a":    {".type": "uplink", "slot": "1", "network": "wan"},
+		"b":    {".type": "uplink", "slot": "2", "network": "usb", "measure": "0"},
+	}
+	c, e := parseConfig(vals)
+	if e != nil || len(c.WAN) != 2 || !c.WAN[0].Measure || c.WAN[1].Measure {
+		t.Fatalf("bad measurement defaults/selection: %+v %v", c, e)
+	}
+	a := &Link{Policy: c.WAN[0], Paths: [2]Path{{Index: 1}}}
+	b := &Link{Policy: c.WAN[1], Paths: [2]Path{{Index: 2}}}
+	down := &Link{Policy: Policy{Measure: true}}
+	if n := measurementCount(Topology{Links: []*Link{a, b, down}}); n != 1 {
+		t.Fatal("wanted only one eligible IPv4 uplink, got", n)
+	}
+}
+
+func TestGameMatchesOnlySelectedClient(t *testing.T) {
+	g := options{".type": "global", "game": "1", "game_clients": "192.168.1.20   192.168.1.10"}
+	c, e := parseConfig(map[string]options{"main": g})
+	if e != nil {
+		t.Fatal(e)
+	}
+	a := &Link{Policy: Policy{ID: 1, Weight: 1, Priority: 1}, Health: [2]Health{{Live: true}}, Score: engine.KernelScore{Game: 1}}
+	b := &Link{Policy: Policy{ID: 2, Weight: 1, Priority: 1}, Health: [2]Health{{Live: true}}, Score: engine.KernelScore{Game: 2}}
+	c.Manual = true
+	out := choices(c, Topology{Links: []*Link{a, b}})
+	if !strings.Contains(out, "ip saddr { 192.168.1.10, 192.168.1.20 } meta l4proto udp ct mark set 0x4e4d0002 return") ||
+		!strings.Contains(out, "ct mark set numgen random mod 1024") || a.Share != 512 || b.Share != 512 ||
+		a.GameShare != 0 || b.GameShare != bucketCount {
+		t.Fatal(out, a, b)
+	}
+	if strings.Contains(choices(c, Topology{}), "return return") {
+		t.Fatal("empty uplink selection must use valid nft syntax")
+	}
+	for _, invalid := range []string{"192.168.1.0/24", "192.168.1.20; drop", "2001:db8::1"} {
+		g["game_clients"] = invalid
+		if _, e := parseConfig(map[string]options{"main": g}); e == nil {
+			t.Fatal("accepted invalid game client:", invalid)
+		}
 	}
 }

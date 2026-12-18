@@ -51,6 +51,7 @@ type Slot struct {
 	limit                 atomic.Pointer[limitPair] // nil = unlimited; see limit.go
 
 	// guarded by Scheduler.mu
+	learnProfile     string
 	weight           [2]float64
 	present          bool
 	state            [2]linkState
@@ -271,13 +272,14 @@ func (s *Scheduler) Update(nics []nics.Nic) {
 			}
 		}
 		if found == nil {
-			sl := &Slot{Name: n.Name, Index: n.Index, key: n.Name, weight: [2]float64{n.Weight, n.Weight}, present: true}
+			sl := &Slot{Name: n.Name, Index: n.Index, key: n.Name, learnProfile: n.LearningProfile, weight: [2]float64{n.Weight, n.Weight}, present: true}
 			sl.addr.Store(na)
 			sl.setLimit(s.limits[n.Name])
 			s.slots = append(s.slots, sl)
 			continue
 		}
 		found.present = true
+		found.learnProfile = n.LearningProfile
 		if !s.auto {
 			found.weight = [2]float64{n.Weight, n.Weight}
 		}

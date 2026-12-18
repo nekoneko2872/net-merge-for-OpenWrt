@@ -10,11 +10,12 @@ import (
 // Nic is one physical adapter with the source addresses flows are pinned to: its IPv4 address
 // and/or its global IPv6 address (either may be nil).
 type Nic struct {
-	Name   string
-	Index  int // interface index, used to force egress (IP_UNICAST_IF); 0 = don't force
-	IP     net.IP
-	IP6    net.IP
-	Weight float64
+	Name            string
+	Index           int // interface index, used to force egress (IP_UNICAST_IF); 0 = don't force
+	IP              net.IP
+	IP6             net.IP
+	Weight          float64
+	LearningProfile string // optional stable WAN identity; leave empty to require the same IP
 }
 
 // Skip is an adapter that was seen but not used, with the reason (shown by `net-merge list`).
