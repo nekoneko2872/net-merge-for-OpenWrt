@@ -48,12 +48,12 @@ install_net_merge() {
 	trap 'rm -rf "$tmp"' EXIT
 	trap 'exit 1' HUP INT TERM
 	cd "$tmp"
-	base=https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download/v0.1.1
-	set -- luci-app-net-merge-0.1.1-r1.apk luci-i18n-net-merge-ja-0.1.1-r1.apk net-merge-0.1.1-r1.apk
+	base=https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download/v0.1.2
+	set -- luci-app-net-merge-0.1.2-r1.apk luci-i18n-net-merge-ja-0.1.2-r1.apk net-merge-0.1.2-r1.apk
 	for file in net-merge-public.pem SHA256SUMS "$@"; do
 		wget -O "$file" "$base/$file"
 	done
-	echo 'c7d9deed746ad11ca054576e47cb6cea6b75d74b5e5efeeb36877882ab876ea1  net-merge-public.pem' | sha256sum -c -
+	echo '3d6cc8218baebdcd92a8e76029719dc8b66d2962412f9e9a33fac31f8fd9a3e0  net-merge-public.pem' | sha256sum -c -
 	[ "$(sha256sum "$@" net-merge-public.pem)" = "$(cat SHA256SUMS)" ] || {
 		echo 'SHA256SUMS と一致しないため中止しました。' >&2
 		return 1

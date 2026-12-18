@@ -7,10 +7,10 @@
 配布している APK は OpenWrt SNAPSHOT の qualcommax/ipq807x（aarch64_cortex-a53）向けです。LuCI と firewall4 が入ったルーターに SSH でログインして、root で次の 1 行を実行してください。
 
 ```sh
-f=$(mktemp) && wget -O "$f" https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download/v0.1.1/install.sh && sh "$f"
+f=$(mktemp) && wget -O "$f" https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download/v0.1.2/install.sh && sh "$f"
 ```
 
-[配布ファイル](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/tag/v0.1.1)のチェックサムと APK の署名を確認し、本体、LuCI 画面、日本語訳の 3 個だけを入れます。公開鍵はこのときだけ使います。空き容量は 4 MiB 強を見込んでください。
+[配布ファイル](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/tag/v0.1.2)のチェックサムと APK の署名を確認し、本体、LuCI 画面、日本語訳の 3 個だけを入れます。公開鍵はこのときだけ使います。空き容量は 4 MiB 強を見込んでください。
 
 必要なパッケージが足りない場合は、導入前の確認で止まります。別の SNAPSHOT からカーネルモジュールを取り寄せることはありません。
 このリポジトリの `install.sh` に `--check` を付けると、空き容量、署名、必須依存を確認するだけで、APK はインストールしません。
