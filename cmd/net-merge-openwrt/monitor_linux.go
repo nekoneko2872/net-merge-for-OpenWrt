@@ -33,12 +33,64 @@ func dial(ctx context.Context, p Path, mark uint32, target string) (net.Conn, er
 	return d.DialContext(ctx, "tcp", target)
 }
 
-func check(ctx context.Context, c Config, t Topology) {
-	var group sync.WaitGroup
+// Only the controller goroutine reads/writes pending and Health. The worker
+// receives copied dial arguments; the job pointer is an opaque generation tag.
+type probeJob struct {
+	link   *Link
+	family int
+	cancel context.CancelFunc
+}
+type probeResult struct {
+	job        *probeJob
+	start, end time.Time
+	ok         bool
+}
+type probeSet struct {
+	pending [maxLinks + 1][2]*probeJob
+	done    chan probeResult
+	workers sync.WaitGroup
+}
+
+func (ps *probeSet) stop() {
+	for id := range ps.pending {
+		for f, j := range ps.pending[id] {
+			if j != nil {
+				j.cancel()
+				ps.pending[id][f] = nil
+			}
+		}
+	}
+}
+
+type probeFunc func(context.Context, Path, uint32, string) bool
+
+func probeTCP(ctx context.Context, p Path, mark uint32, target string) bool {
+	conn, err := dial(ctx, p, mark, target)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+func (ps *probeSet) schedule(ctx context.Context, c Config, t Topology, probe probeFunc) {
+	if ps.done == nil {
+		ps.done = make(chan probeResult, 2*maxLinks)
+	}
+	var current [maxLinks + 1]*Link
 	for _, l := range t.Links {
-		for f, p := range l.Paths {
-			h := &l.Health[f]
-			if p.Index == 0 || time.Now().Before(h.Next) {
+		current[l.ID] = l
+	}
+	now := time.Now()
+	for id, l := range current {
+		for f, j := range ps.pending[id] {
+			// updateTopology preserves *Link only when key and BOTH paths match.
+			// sampleCounters can also withdraw a path in place before a rescan.
+			if j != nil && (l != j.link || l.Paths[f].Index == 0) {
+				j.cancel()
+				ps.pending[id][f], j = nil, nil
+			}
+			if l == nil || j != nil || l.Paths[f].Index == 0 || now.Before(l.Health[f].Next) {
 				continue
 			}
 			target := c.Probe
@@ -46,37 +98,60 @@ func check(ctx context.Context, c Config, t Topology) {
 				target = c.Probe6
 			} else if l.Probe != "" {
 				target = l.Probe
-			} else if h.Missed%2 == 1 {
+			} else if l.Health[f].Missed%2 == 1 {
 				target = c.Alternate
 			}
-			group.Go(func() {
+			sub, cancel := context.WithCancel(ctx)
+			job := &probeJob{link: l, family: f, cancel: cancel}
+			ps.pending[id][f] = job
+			p, mark := l.Paths[f], l.mark()
+			ps.workers.Go(func() {
 				start := time.Now()
-				conn, err := dial(ctx, p, l.mark(), target)
-				elapsed := time.Since(start)
-				delay := time.Duration(c.Interval) * time.Second
-				if err == nil {
-					conn.Close()
-					if h.RTT == 0 || !h.Live {
-						h.RTT = elapsed
-					} else {
-						h.RTT += (elapsed - h.RTT) / 4
-					}
-					h.Live = true
-					h.Last = time.Now()
-					h.Missed = 0
-				} else {
-					h.Missed = min(h.Missed+1, 16)
-					if h.Missed >= c.Misses || time.Since(h.Last) > time.Duration(c.Misses+1)*delay {
-						h.Live = false
-						h.RTT = 0
-						delay = min(time.Minute, delay<<min(4, max(0, h.Missed-c.Misses)))
-					}
+				ok := probe(sub, p, mark, target)
+				r := probeResult{job: job, start: start, end: time.Now(), ok: ok}
+				select {
+				case ps.done <- r:
+				case <-sub.Done():
 				}
-				h.Next = start.Add(delay)
 			})
 		}
 	}
-	group.Wait()
+}
+
+// Return true only when forwarding eligibility changed. RTT changes feed the
+// next regular score update; they don't trigger another sample or nft update.
+func (ps *probeSet) apply(r probeResult, c Config) bool {
+	j := r.job
+	if ps.pending[j.link.ID][j.family] != j {
+		return false
+	}
+	j.cancel()
+	ps.pending[j.link.ID][j.family] = nil
+	h := &j.link.Health[j.family]
+	wasLive := h.Live
+	delay := time.Duration(c.Interval) * time.Second
+	if r.ok {
+		raw := r.end.Sub(r.start)
+		if !h.Live || h.RTT == 0 {
+			h.RTT = raw
+		} else {
+			h.RTT += (raw - h.RTT) / 4
+		}
+		if h.LastRawRTT > 0 {
+			delta := (raw - h.LastRawRTT).Abs()
+			h.Jitter += (delta - h.Jitter) / 4
+		}
+		h.LastRawRTT, h.Live, h.Last, h.Missed = raw, true, r.end, 0
+	} else {
+		h.Missed = min(h.Missed+1, 16)
+		if h.Missed >= c.Misses || r.end.Sub(h.Last) > time.Duration(c.Misses+1)*delay {
+			h.Live = false
+			h.RTT, h.Jitter, h.LastRawRTT = 0, 0, 0
+			delay = min(time.Minute, delay<<min(4, max(0, h.Missed-c.Misses)))
+		}
+	}
+	h.Next = r.start.Add(delay)
+	return h.Live != wasLive
 }
 
 func counters(t Topology) (bool, error) {

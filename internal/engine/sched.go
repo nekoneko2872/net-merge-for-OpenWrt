@@ -170,6 +170,10 @@ type SlotStats struct {
 // weighted least-busy exploration otherwise. Static mode uses weighted open-flow
 // counts. Data transfer accounting stays lock-free.
 type Scheduler struct {
+	// The OpenWrt controller scores multiple WANs for one game route.
+	kernelGameWinner   *Slot
+	kernelDownFraction float64
+
 	mu            sync.Mutex
 	slots         []*Slot
 	auto          bool

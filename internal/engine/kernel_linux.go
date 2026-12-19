@@ -10,8 +10,10 @@ import (
 type KernelSample struct {
 	Name        string
 	Live        bool
-	Rate, Limit [2]float64 // bytes/s
-	RTT         time.Duration
+	Rate, Limit [2]float64    // bytes/s
+	RTT, Jitter time.Duration // Handshake RTT and smoothed change between successful probes.
+	Missed      int           // Consecutive failed probes; not a packet-loss percentage.
+	Priority    int           // Lower tiers are preferred by the controller.
 	Connections int64
 	NoCounts    bool // Per-WAN conntrack marks are unavailable.
 	Baseline    [2]float64
@@ -22,7 +24,7 @@ type KernelScore struct {
 	Weight, Game, Load float64
 }
 
-// KernelScores uses the desktop scheduler's learner and completion model
+// KernelScores uses the shared rate learner and estimates directional headroom
 // without tracking sockets or running Tick's per-flow accounting pass.
 // Pass one sample per slot, in Update order. Slot keys include link identity.
 func (s *Scheduler) KernelScores(dt time.Duration, samples []KernelSample, out []KernelScore) {
@@ -44,14 +46,6 @@ func (s *Scheduler) KernelScores(dt time.Duration, samples []KernelSample, out [
 		}
 		sl.rtt[f] = a.RTT
 		sl.rateIn[f], sl.rateOut[f] = a.Rate[0], a.Rate[1]
-		sl.sampledBusy[f] = max(0, a.Connections)
-		sl.busyCount[f] = sl.sampledBusy[f]
-		if a.NoCounts {
-			sl.busyCount[f], sl.sampledBusy[f] = 0, 0
-		} else if a.Rate[0]+a.Rate[1] > 0 && sl.busyCount[f] == 0 {
-			sl.busyCount[f] = 1
-			sl.sampledBusy[f] = 1
-		}
 		for d, b := range a.Baseline {
 			if b >= minMeasuredPeak {
 				sl.bandwidth[f][d] = b
@@ -60,38 +54,120 @@ func (s *Scheduler) KernelScores(dt time.Duration, samples []KernelSample, out [
 		}
 	}
 	if dt > 0 {
-		s.updateBandwidthLocked(dt.Seconds())
-	} else {
-		s.reweightBandwidthLocked()
+		// Only one physical sample per WAN. An idle slow link does not
+		// become faster merely because another link has a higher peak.
+		s.observeRatesLocked(f, dt.Seconds())
 	}
-	forecast := s.forecastLocked("", f)
-	ready := s.forecastReadyLocked(f, forecast)
+	// At cold start, compare in the same units even with missing conntrack
+	// counts or only one learned direction. Use peers as a provisional
+	// estimate, never as a learned sample or displayed capacity.
+	var sum, rates [2]float64
+	var n [2]int
+	for i, sl := range s.slots {
+		if !samples[i].Live {
+			continue
+		}
+		for d, b := range sl.bandwidth[f] {
+			rates[d] += max(0, samples[i].Rate[d])
+			if b > 0 && sl.bandwidthSamples[f][d] >= 3 {
+				sum[d] += b
+				n[d]++
+			}
+		}
+	}
+	var prior [2]float64
+	for d := range prior {
+		prior[d] = 1 << 20 // neutral 1 MiB/s prior if no WAN is learned
+		if n[d] > 0 {
+			prior[d] = sum[d] / float64(n[d])
+		}
+	}
+	// No pretense of knowing the direction of a new connection. In a
+	// strongly one-way phase keep a small allowance for reverse traffic;
+	// during mixed/idle phases give both directions equal importance.
+	// Track the actual mix of recently transferred bytes, rather than
+	// flipping abruptly to one direction at a ratio threshold. Fast
+	// health events and reference runs (dt=0) aren't new traffic samples.
+	if dt > 0 {
+		if total := rates[0] + rates[1]; total >= minMeasuredPeak {
+			s.kernelDownFraction = max(.05, min(.95, rates[0]/total))
+		} else if s.directionIdle[f] >= 3*time.Second {
+			s.kernelDownFraction = .5
+		}
+	}
+	down := s.kernelDownFraction
+	if down == 0 {
+		down = .5
+	}
+	best, prev := -1, -1
 	for i, sl := range s.slots {
 		a := samples[i]
 		v := KernelScore{Capacity: sl.bandwidth[f]}
 		if a.Live {
-			for d, b := range v.Capacity {
-				if limit := a.Limit[d]; limit > 0 && (b == 0 || limit < b) {
-					sl.bandwidth[f][d] = limit
+			var seconds float64
+			for d, learned := range v.Capacity {
+				b := learned
+				if k := sl.bandwidthSamples[f][d]; k < 3 || b <= 0 {
+					b = prior[d]
+					if learned > 0 && k > 0 {
+						b += (learned - b) * float64(k) / 3
+					}
 				}
-				if c := sl.bandwidth[f][d]; c > 0 {
-					v.Load = math.Max(v.Load, a.Rate[d]/c)
+				if limit := a.Limit[d]; limit > 0 {
+					b = min(b, limit)
 				}
+				rate := max(0, a.Rate[d])
+				// Only display load against an actual estimate/configured cap.
+				if learned > 0 || a.Limit[d] > 0 {
+					actual := learned
+					if lim := a.Limit[d]; lim > 0 && (actual == 0 || lim < actual) {
+						actual = lim
+					}
+					v.Load = max(v.Load, rate/actual)
+				}
+				// Available bytes/s, with a fair-share floor for a new
+				// transfer on a saturated TCP link. Count influences the
+				// floor only: idle conntrack entries aren't queued work.
+				peers := int64(1)
+				if !a.NoCounts {
+					peers = max(1, min(8, a.Connections))
+				}
+				headroom := max(b-rate, b/float64(1+peers))
+				fraction := down
+				if d == 1 {
+					fraction = 1 - down
+				}
+				seconds += defaultWorkloadBytes * fraction / headroom
 			}
-			busy := math.Sqrt(1 + float64(sl.busy(f)))
 			rtt := a.RTT.Seconds()
 			if rtt <= 0 {
 				rtt = 1
 			}
-			v.Game = 1 / (rtt * busy)
-			v.Weight = sl.weight[f] / (busy * (1 + 10*rtt) * (1 + v.Load))
-			if ready && !a.NoCounts {
-				if t, ok := s.completionScoreLocked(sl, f, forecast); ok && t > 0 {
-					v.Weight = 1 / (t * math.Sqrt(busy))
-				}
+			// Keep probe latency bounded in throughput mode, not in game
+			// mode. Use jitter and recent misses instead of socket count.
+			v.Weight = 1 / (seconds + min(.05, rtt))
+			gameDelay := rtt + 2*max(0, a.Jitter.Seconds())
+			v.Game = 1 / (gameDelay * (1 + float64(min(4, max(0, a.Missed)))))
+			if best < 0 || a.Priority < samples[best].Priority ||
+				a.Priority == samples[best].Priority && v.Game > out[best].Game {
+				best = i
 			}
-			sl.bandwidth[f] = v.Capacity
+			if sl == s.kernelGameWinner {
+				prev = i
+			}
 		}
 		out[i] = v
+	}
+	// Do not flip new game flows back and forth on near-equal probe
+	// results. Dead links/newly available better priority tiers bypass
+	// stickiness immediately. The existing nft picker compares Game.
+	s.kernelGameWinner = nil
+	if best >= 0 {
+		if prev >= 0 && prev != best && samples[prev].Priority == samples[best].Priority &&
+			out[prev].Game*1.10 >= out[best].Game {
+			out[prev].Game = math.Nextafter(out[best].Game, math.Inf(1))
+			best = prev
+		}
+		s.kernelGameWinner = s.slots[best]
 	}
 }

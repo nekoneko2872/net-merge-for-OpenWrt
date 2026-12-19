@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 )
@@ -123,6 +124,67 @@ type features struct {
 	connlimit, timeout bool
 }
 
+// Keep health-driven changes out of the base table: replacing it also resets
+// stateful limit/connlimit expressions for otherwise healthy WANs.
+type livePolicy struct {
+	route    [2]string // ct marks eligible for restoration, by IP family
+	blockUDP bool      // sampled admission cap; the kernel connlimit remains active
+	select6  string    // ordered prefix rules; the first matching live WAN wins
+}
+
+func livePolicyFor(c Config, t Topology) livePolicy {
+	var policy livePolicy
+	var allowed [2][]string
+	var v6 strings.Builder
+	var udp int64
+	for _, l := range t.Links {
+		udp += l.UDP
+		for f, path := range l.Paths {
+			if path.Index != 0 && (l.Health[f].Live || !c.Failover) {
+				allowed[f] = append(allowed[f], fmt.Sprintf("0x%x", l.mark()))
+			}
+		}
+		if c.IPv6 && l.Health[1].Live && len(l.Paths[1].Sources) != 0 {
+			fmt.Fprintf(&v6, "add rule %s select6 ip6 saddr { %s } ct mark set 0x%x return\n",
+				table, strings.Join(l.Paths[1].Sources, ", "), l.mark())
+		}
+	}
+	for f := range allowed {
+		policy.route[f] = strings.Join(allowed[f], ", ")
+	}
+	policy.blockUDP = udp >= int64(c.UDPMax)
+	policy.select6 = v6.String()
+	return policy
+}
+
+// Return just the changed objects, in one nft -f transaction together with
+// the IPv4 picker and heartbeat. Each named mark set holds at most maxLinks.
+func (p livePolicy) delta(old livePolicy) string {
+	var b strings.Builder
+	set := func(name, elements string) {
+		fmt.Fprintf(&b, "flush set %s %s\n", table, name)
+		if elements != "" {
+			fmt.Fprintf(&b, "add element %s %s { %s }\n", table, name, elements)
+		}
+	}
+	if p.blockUDP != old.blockUDP {
+		elements := ""
+		if p.blockUDP {
+			elements = "udp"
+		}
+		set("blocked_l4", elements)
+	}
+	for f, name := range [2]string{"route4", "route6"} {
+		if p.route[f] != old.route[f] {
+			set(name, p.route[f])
+		}
+	}
+	if p.select6 != old.select6 {
+		fmt.Fprintf(&b, "flush chain %s select6\n%s", table, p.select6)
+	}
+	return b.String()
+}
+
 func rules(c Config, t Topology, f features) string {
 	var b strings.Builder
 	line := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
@@ -132,7 +194,13 @@ func rules(c Config, t Topology, f features) string {
 	if f.timeout {
 		line(" ct timeout udp4 { protocol udp; l3proto ip; policy = { unreplied : %d, replied : %d }; }", min(30, c.UDPTimeout), c.UDPTimeout)
 	}
+	line(" set blocked_l4 { type inet_proto; }")
+	line(" set route4 { type mark; }")
+	line(" set route6 { type mark; }")
 	line(" chain select4 { }")
+	if c.IPv6 {
+		line(" chain select6 { }")
+	}
 	line(" chain steer {")
 	line("  ct direction reply return")
 	line("  meta mark != 0 return")
@@ -147,13 +215,7 @@ func rules(c Config, t Topology, f features) string {
 	line("  udp dport { 53, 67, 68, 546, 547, 5353, 5355 } return")
 	line("  tcp dport { 22, 53 } return")
 	line("  ct state { invalid, untracked } return")
-	var udp int64
-	for _, l := range t.Links {
-		udp += l.UDP
-	}
-	if udp >= int64(c.UDPMax) {
-		line("  meta l4proto udp ct mark 0 return")
-	}
+	line("  ct mark 0 meta l4proto @blocked_l4 return")
 	// Bound admission within a sampling interval. Excess UDP stays on the
 	// normal route and remains subject to the existing firewall.
 	if f.connlimit {
@@ -161,20 +223,10 @@ func rules(c Config, t Topology, f features) string {
 	}
 	line("  meta nfproto ipv4 ct state new ct mark 0 jump select4")
 	if c.IPv6 {
-		for _, l := range t.Links {
-			if l.Health[1].Live && len(l.Paths[1].Sources) > 0 {
-				line("  ip6 saddr { %s } ct state new ct mark 0 ct mark set 0x%x", strings.Join(l.Paths[1].Sources, ", "), l.mark())
-			}
-		}
+		line("  meta nfproto ipv6 ct state new ct mark 0 jump select6")
 	}
-	for _, l := range t.Links {
-		for f, p := range l.Paths {
-			if p.Index == 0 || !l.Health[f].Live && c.Failover {
-				continue
-			}
-			line("  meta nfproto %s ct mark 0x%x meta mark set ct mark", []string{"ipv4", "ipv6"}[f], l.mark())
-		}
-	}
+	line("  meta nfproto ipv4 ct mark @route4 meta mark set ct mark")
+	line("  meta nfproto ipv6 ct mark @route6 meta mark set ct mark")
 	if f.timeout {
 		line("  meta nfproto ipv4 meta l4proto udp ct state new meta mark & 0xffffff00 == 0x4e4d0000 ct timeout set \"udp4\"")
 	}
@@ -186,9 +238,9 @@ func rules(c Config, t Topology, f features) string {
 	line(" }")
 	var wan []string
 	for _, l := range t.Links {
-		for f, p := range l.Paths {
-			if p.Index != 0 && (f == 0 || p.Dev != l.Paths[0].Dev) {
-				wan = append(wan, p.Dev)
+		for _, name := range ruleLinkFor(l).dev {
+			if name != "" {
+				wan = append(wan, name)
 			}
 		}
 	}
@@ -212,8 +264,59 @@ func rules(c Config, t Topology, f features) string {
 	return b.String()
 }
 
+// A detached snapshot of the inputs to rules; Links and Paths are mutated in
+// place by the controller. Compare fields, not the formatted table, on ticks.
+type ruleLink struct {
+	mark  uint32
+	dev   [2]string
+	limit [2]float64
+}
+
+func ruleLinkFor(l *Link) ruleLink {
+	out := ruleLink{mark: l.mark(), limit: l.Limit}
+	for f, p := range l.Paths {
+		if p.Index != 0 && (f == 0 || p.Dev != l.Paths[0].Dev) {
+			out.dev[f] = p.Dev
+		}
+	}
+	return out
+}
+
+type basePolicy struct {
+	ipv6            bool
+	udpMax, timeout int
+	local           [2][]string
+	lan             []string
+	links           []ruleLink
+}
+
+func basePolicyFor(c Config, t Topology) basePolicy {
+	p := basePolicy{ipv6: c.IPv6, udpMax: c.UDPMax, timeout: c.UDPTimeout,
+		local: [2][]string{slices.Clone(t.Local[0]), slices.Clone(t.Local[1])},
+		lan:   slices.Clone(t.LAN), links: make([]ruleLink, len(t.Links))}
+	for i, l := range t.Links {
+		p.links[i] = ruleLinkFor(l)
+	}
+	return p
+}
+func (p *basePolicy) matches(c Config, t Topology) bool {
+	if p.ipv6 != c.IPv6 || p.udpMax != c.UDPMax || p.timeout != c.UDPTimeout ||
+		!slices.Equal(p.lan, t.LAN) || !slices.Equal(p.local[0], t.Local[0]) ||
+		!slices.Equal(p.local[1], t.Local[1]) || len(p.links) != len(t.Links) {
+		return false
+	}
+	for i, l := range t.Links {
+		if p.links[i] != ruleLinkFor(l) {
+			return false
+		}
+	}
+	return true
+}
+
 type Firewall struct {
 	body, pick string
+	live       livePolicy
+	base       basePolicy
 	last       time.Time
 	features
 }
@@ -246,6 +349,8 @@ func (fw *Firewall) remove() error {
 	}
 	fw.body = ""
 	fw.pick = ""
+	fw.live = livePolicy{}
+	fw.base = basePolicy{}
 	return nil
 }
 
@@ -253,13 +358,16 @@ func (fw *Firewall) remove() error {
 // independently, and cache only the combination the kernel accepted.
 func (fw *Firewall) install(c Config, t Topology, prefix, pick string, run func(string) error) error {
 	var err error
+	live := livePolicyFor(c, t)
+	initialize := live.delta(livePolicy{})
 	for _, f := range []features{{true, true}, {false, true}, {true, false}, {}} {
 		if fw.body != "" && (f.connlimit && !fw.connlimit || f.timeout && !fw.timeout) {
 			continue
 		}
 		body := rules(c, t, f)
-		if err = run(prefix + body + pick); err == nil {
-			fw.features, fw.body, fw.pick, fw.last = f, body, pick, time.Now()
+		if err = run(prefix + body + initialize + pick); err == nil {
+			fw.features, fw.body, fw.pick, fw.last, fw.live = f, body, pick, time.Now(), live
+			fw.base = basePolicyFor(c, t)
 			return nil
 		}
 	}
@@ -269,7 +377,7 @@ func (fw *Firewall) install(c Config, t Topology, prefix, pick string, run func(
 func (fw *Firewall) sync(c Config, t Topology) error {
 	pick := choices(c, t)
 	script := ""
-	if fw.body == "" || rules(c, t, fw.features) != fw.body {
+	if fw.body == "" || !fw.base.matches(c, t) {
 		exists, e := tableExists()
 		if e != nil {
 			return e
@@ -278,24 +386,31 @@ func (fw *Firewall) sync(c Config, t Topology) error {
 			script = "delete table " + table + "\n"
 		}
 		return fw.install(c, t, script, pick, nft)
-	} else {
-		if time.Since(fw.last) > 8*time.Second {
-			script = "flush set " + table + " alive\nadd element " + table + " alive { ipv4, ipv6 }\n"
-		}
-		if fw.pick != pick {
-			script += pick
-		}
+	}
+	return fw.refresh(pick, livePolicyFor(c, t), time.Now(), nft)
+}
+
+func (fw *Firewall) refresh(pick string, live livePolicy, now time.Time, run func(string) error) error {
+	heartbeat := now.Sub(fw.last) > 8*time.Second
+	script := live.delta(fw.live)
+	if heartbeat {
+		script += "flush set " + table + " alive\nadd element " + table + " alive { ipv4, ipv6 }\n"
+	}
+	if fw.pick != pick {
+		script += pick
 	}
 	if script == "" {
 		return nil
 	}
-	if e := nft(script); e != nil {
+	if err := run(script); err != nil {
+		// Force the next sync to re-check table ownership and re-install.
 		fw.body = ""
-		return e
+		return err
 	}
-	if strings.Contains(script, "flush set") {
-		fw.last = time.Now()
+	// Unrelated set updates must never postpone the 24-second watchdog.
+	if heartbeat {
+		fw.last = now
 	}
-	fw.pick = pick
+	fw.pick, fw.live = pick, live
 	return nil
 }

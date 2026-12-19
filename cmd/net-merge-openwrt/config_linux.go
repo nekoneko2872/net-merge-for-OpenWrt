@@ -80,10 +80,10 @@ type Link struct {
 	Share, GameShare int
 }
 type Health struct {
-	Live       bool
-	Missed     int
-	RTT        time.Duration
-	Next, Last time.Time
+	Live                    bool
+	Missed                  int
+	RTT, Jitter, LastRawRTT time.Duration
+	Next, Last              time.Time
 }
 type Topology struct {
 	Default int

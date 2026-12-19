@@ -39,35 +39,74 @@ func readTable(r io.Reader) (totals, bool) {
 	var v totals
 	s := bufio.NewScanner(r)
 	for s.Scan() {
-		var marked, udp bool
-		for field := range bytes.FieldsSeq(s.Bytes()) {
-			if bytes.Equal(field, []byte("udp")) {
-				udp = true
-			}
-			if !bytes.HasPrefix(field, []byte("mark=")) {
-				continue
-			}
-			n, err := strconv.ParseUint(string(field[5:]), 0, 32)
-			if err != nil {
-				return totals{}, false
-			}
-			marked = true
-			if id := uint32(n) - tag; id > 0 && id <= maxLinks {
-				v.active[id]++
-				if udp {
-					v.udp[id]++
-				}
-			}
-			break
-		}
-		if !marked {
+		id, udp, ok := procRow(s.Bytes())
+		if !ok {
 			return totals{}, false
+		}
+		if id > 0 {
+			v.active[id]++
+			if udp {
+				v.udp[id]++
+			}
 		}
 	}
 	if s.Err() != nil {
 		return totals{}, false
 	}
 	return v, true
+}
+
+func procID(field []byte) (int, bool) {
+	if len(field) == 1 && field[0] == '0' {
+		return 0, true
+	}
+	n, err := strconv.ParseUint(string(field), 0, 32)
+	id := uint32(n) - tag
+	if err != nil {
+		return 0, false
+	}
+	if id == 0 || id > maxLinks {
+		return 0, true
+	}
+	return int(id), true
+}
+
+// In the kernel's space-separated format the mark is usually near the end,
+// after both address tuples. Find it directly instead of tokenizing both
+// tuples. Only a managed mark needs a protocol lookup. Keep full-token
+// parsing as a fallback for unusual separators or field-name substrings.
+func procRow(line []byte) (int, bool, bool) {
+	i := bytes.Index(line, []byte("mark="))
+	if i < 0 {
+		return 0, false, false
+	}
+	if i == 0 || line[i-1] == ' ' {
+		value, _, _ := bytes.Cut(line[i+5:], []byte(" "))
+		if id, ok := procID(value); ok {
+			if id == 0 {
+				return 0, false, true
+			}
+			before := line[:i]
+			j := bytes.Index(before, []byte("udp"))
+			if j < 0 {
+				return id, false, true
+			}
+			if (j == 0 || before[j-1] == ' ') && j+3 < len(before) && before[j+3] == ' ' {
+				return id, true, true
+			}
+		}
+	}
+	udp := false
+	for field := range bytes.FieldsSeq(line) {
+		if bytes.Equal(field, []byte("udp")) {
+			udp = true
+		}
+		if value, found := bytes.CutPrefix(field, []byte("mark=")); found {
+			id, ok := procID(value)
+			return id, udp && id > 0, ok
+		}
+	}
+	return 0, false, false
 }
 
 func (c *Counts) pollProc() {

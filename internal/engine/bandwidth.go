@@ -47,49 +47,55 @@ func (s *Scheduler) capacityLocked(sl *Slot, f Family, d int) float64 {
 	return capacity
 }
 
+// Record samples for one family without deriving desktop per-flow weights.
+// The kernel backend observes one physical uplink across both IP families.
+func (s *Scheduler) observeRatesLocked(f Family, sec float64) {
+	var totalDown, totalUp float64
+	for _, sl := range s.slots {
+		if s.bandwidthEligibleLocked(sl, f) {
+			totalDown += sl.rateIn[f]
+			totalUp += sl.rateOut[f]
+		}
+		for d, r := range []float64{sl.rateIn[f], sl.rateOut[f]} {
+			estimate := sl.bandwidth[f][d]
+			if r < minMeasuredPeak || r < 0.05*estimate {
+				continue
+			}
+			if sl.bandwidthSamples[f][d] < math.MaxUint32 {
+				sl.bandwidthSamples[f][d]++
+			}
+			if estimate == 0 {
+				sl.bandwidth[f][d] = r
+				continue
+			}
+			tau := 2.0
+			if r < estimate {
+				tau = 30
+			}
+			sl.bandwidth[f][d] += (r - estimate) * (1 - math.Exp(-sec/tau))
+		}
+	}
+	if totalDown+totalUp >= minMeasuredPeak {
+		s.directionIdle[f] = 0
+		switch {
+		case totalDown > 2*totalUp:
+			s.phase[f] = TrafficDownload
+		case totalUp > 2*totalDown:
+			s.phase[f] = TrafficUpload
+		default:
+			s.phase[f] = TrafficMixed
+		}
+	} else {
+		s.directionIdle[f] += time.Duration(sec * float64(time.Second))
+		if s.directionIdle[f] >= 3*time.Second {
+			s.phase[f] = TrafficMixed
+		}
+	}
+}
+
 func (s *Scheduler) updateBandwidthLocked(sec float64) {
 	for _, f := range []Family{Fam4, Fam6} {
-		var totalDown, totalUp float64
-		for _, sl := range s.slots {
-			if s.bandwidthEligibleLocked(sl, f) {
-				totalDown += sl.rateIn[f]
-				totalUp += sl.rateOut[f]
-			}
-			for d, r := range []float64{sl.rateIn[f], sl.rateOut[f]} {
-				estimate := sl.bandwidth[f][d]
-				if r < minMeasuredPeak || r < 0.05*estimate {
-					continue
-				}
-				if sl.bandwidthSamples[f][d] < math.MaxUint32 {
-					sl.bandwidthSamples[f][d]++
-				}
-				if estimate == 0 {
-					sl.bandwidth[f][d] = r
-					continue
-				}
-				tau := 2.0
-				if r < estimate {
-					tau = 30
-				}
-				sl.bandwidth[f][d] += (r - estimate) * (1 - math.Exp(-sec/tau))
-			}
-		}
-		if totalDown+totalUp >= minMeasuredPeak {
-			s.directionIdle[f] = 0
-			switch {
-			case totalDown > 2*totalUp:
-				s.phase[f] = TrafficDownload
-			case totalUp > 2*totalDown:
-				s.phase[f] = TrafficUpload
-			default:
-				s.phase[f] = TrafficMixed
-			}
-		} else {
-			s.directionIdle[f] += time.Duration(sec * float64(time.Second))
-			if s.directionIdle[f] >= 3*time.Second {
-				s.phase[f] = TrafficMixed
-			}
-		}
+		s.observeRatesLocked(f, sec)
 		// Preserve the bounded recovery of old pessimistic samples, independently per
 		// direction. Manual reference capacities aren't modified by this estimator.
 		for d := 0; d < 2; d++ {
@@ -174,6 +180,7 @@ func (s *Scheduler) ResetLearning() {
 		sl.weight = [2]float64{1, 1}
 	}
 	s.phase = [2]TrafficDirection{}
+	s.kernelGameWinner, s.kernelDownFraction = nil, 0
 	s.directionIdle = [2]time.Duration{}
 	s.history = nil
 	s.historyKeys = [workloadHistoryLimit]string{}

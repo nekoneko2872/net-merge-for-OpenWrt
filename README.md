@@ -64,6 +64,10 @@ connlimit がない環境では、UDP の接続数を定期的に確認します
 
 mwan3 や pbr と併用する場合は、経路表 27401〜27416、ルール優先度 27400〜27416、mark 0x4e4d0001〜0x4e4d0010 の重複に注意してください。フローオフロードが有効だと、帯域制限が一部の通信に効かないことがあります。
 
+## 性能計測・配布
+
+[LAN側からの性能計測](openwrt/lab/PERFORMANCE.ja.md)と、[高速化版の配布・LuCI更新の確認手順](openwrt/lab/PERFORMANCE-RELEASE.ja.md)を参照してください。
+
 ## ビルド
 
 Linux、Go 1.27、LuCI の po2lmo、対象の OpenWrt SDK を使います。SDK 側で `make defconfig` を済ませ、APK の署名鍵を用意してから実行します。

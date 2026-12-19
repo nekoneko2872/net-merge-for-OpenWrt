@@ -28,6 +28,8 @@ type Controller struct {
 	topo                           Topology
 	fw                             Firewall
 	counts                         Counts
+	probes                         probeSet
+	scanned                        time.Time
 	sched                          *engine.Scheduler
 	samples                        []engine.KernelSample
 	scores                         []engine.KernelScore
@@ -154,9 +156,21 @@ func (d *Controller) updateTopology(t Topology) {
 	d.note("interfaces updated")
 }
 
+// Hotplug is the fast path. Reconcile out-of-band edits/lost notifications
+// periodically; poll faster while a configured uplink has no usable path.
+func reconcileInterval(t Topology) time.Duration {
+	for _, l := range t.Links {
+		if l.Paths[0].Index == 0 && l.Paths[1].Index == 0 {
+			return 6 * time.Second
+		}
+	}
+	return 30 * time.Second
+}
+
 func (d *Controller) step(ctx context.Context) error {
 	now := time.Now()
 	if !now.Before(d.refresh) {
+		d.scanned = now
 		t, e := topology(d.c)
 		if e != nil {
 			return e
@@ -165,7 +179,7 @@ func (d *Controller) step(ctx context.Context) error {
 			return e
 		}
 		d.updateTopology(t)
-		d.refresh = now.Add(6 * time.Second)
+		d.refresh = now.Add(reconcileInterval(t))
 	}
 	t := d.topo
 	lost, e := counters(t)
@@ -176,7 +190,7 @@ func (d *Controller) step(ctx context.Context) error {
 		d.refresh = time.Time{}
 		d.note("uplink disconnected; refreshing routes")
 	}
-	check(ctx, d.c, t)
+	d.probes.schedule(ctx, d.c, t, probeTCP)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -202,26 +216,34 @@ func (d *Controller) step(ctx context.Context) error {
 		default:
 		}
 	}
-	for i, l := range t.Links {
-		d.samples[i] = engine.KernelSample{Name: l.Key, Rate: l.Rate, Limit: l.Limit, Baseline: l.Base, RTT: l.Health[0].RTT, Live: l.Health[0].Live, Connections: l.Connections, NoCounts: source == ""}
-		l.Base = [2]float64{}
-	}
+
 	dt := time.Since(d.last)
 	if dt > 30*time.Second || d.results != nil {
 		dt = 0
 	}
 	d.last = time.Now()
-	d.sched.KernelScores(dt, d.samples, d.scores)
-	for i, l := range t.Links {
-		l.Score = d.scores[i]
-	}
-	if e := d.fw.sync(d.c, t); e != nil {
+	if e := d.rescore(source, dt); e != nil {
 		return e
 	}
 	if d.results == nil {
 		d.persist()
 	}
 	return d.status(source, "")
+}
+
+// Rescore with dt=0 on a live/dead transition: do not double-count the
+// last interval's bytes in the bandwidth learner.
+func (d *Controller) rescore(source string, dt time.Duration) error {
+	t := d.topo
+	for i, l := range t.Links {
+		d.samples[i] = engine.KernelSample{Name: l.Key, Rate: l.Rate, Limit: l.Limit, Baseline: l.Base, RTT: l.Health[0].RTT, Jitter: l.Health[0].Jitter, Missed: l.Health[0].Missed, Priority: l.Priority, Live: l.Health[0].Live, Connections: l.Connections, NoCounts: source == ""}
+		l.Base = [2]float64{}
+	}
+	d.sched.KernelScores(dt, d.samples, d.scores)
+	for i, l := range t.Links {
+		l.Score = d.scores[i]
+	}
+	return d.fw.sync(d.c, t)
 }
 func (d *Controller) status(source, problem string) error {
 	type row struct {
@@ -312,6 +334,14 @@ func (d *Controller) startMeasure(ctx context.Context) {
 }
 
 func (d *Controller) cleanup() error {
+	d.probes.stop()
+	if d.results != nil {
+		d.cancel()
+		d.results = nil
+	}
+	for _, l := range d.topo.Links {
+		l.Health = [2]Health{}
+	}
 	os.Remove(runDir + "/status.json")
 	return errors.Join(d.fw.remove(), routes(d.c, Topology{}, true))
 }
@@ -355,24 +385,50 @@ func run() error {
 	defer cancel()
 	ch := make(chan os.Signal, 4)
 	signal.Notify(ch, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2)
+	defer signal.Stop(ch)
 	go d.counts.watch()
+	defer func() { d.probes.stop(); d.probes.workers.Wait() }()
 	delay := 2 * time.Second
+	var next time.Time // first pass is immediate
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	backoff := func(err error) {
+		d.note(err.Error())
+		d.cleanup()
+		d.status("", err.Error())
+		d.refresh = time.Time{}
+		delay = min(30*time.Second, 2*delay)
+		next = time.Now().Add(delay)
+	}
 	for ctx.Err() == nil {
-		if e = d.step(ctx); e != nil {
-			if ctx.Err() != nil {
-				break
+		if !time.Now().Before(next) {
+			if err := d.step(ctx); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				backoff(err)
+			} else {
+				delay = 2 * time.Second
+				next = time.Now().Add(delay)
 			}
-			d.note(e.Error())
-			d.cleanup()
-			d.status("", e.Error())
-			d.refresh = time.Time{}
-			delay = min(30*time.Second, 2*delay)
-		} else {
-			delay = 2 * time.Second
 		}
+		// Keep an absolute deadline: a stream of probe completions must not
+		// postpone counters, reconciliation, status or the alive-set heartbeat.
+		timer.Reset(time.Until(next))
 		select {
 		case <-ctx.Done():
 			return nil
+		case r := <-d.probes.done:
+			if d.probes.apply(r, d.c) {
+				source := d.counts.apply(d.topo)
+				err := d.rescore(source, 0)
+				if err == nil {
+					err = d.status(source, "")
+				}
+				if err != nil {
+					backoff(err)
+				}
+			}
 		case s := <-ch:
 			switch s {
 			case syscall.SIGUSR1:
@@ -381,8 +437,14 @@ func run() error {
 				d.reset()
 			case syscall.SIGHUP:
 				d.refresh = time.Time{}
+				// Coalesce netifd event bursts. A stable path gets an immediate
+				// scan; events just after a scan schedule a trailing rescan.
+				deadline := d.scanned.Add(500 * time.Millisecond)
+				if delay == 2*time.Second && next.After(deadline) {
+					next = deadline
+				}
 			}
-		case <-time.After(delay):
+		case <-timer.C:
 		}
 	}
 	return nil

@@ -21,10 +21,18 @@ def wait(fn,seconds=18):
 def route(host='lan',n=32):
     return set(call(host,'curl','-fsS','--max-time','2','-H','Connection: close','http://198.18.0.1:8080/[1-%d]'%n))
 
+def both_live():
+    # The async controller may publish before either initial probe completes.
+    raw = sh('cat /var/run/net-merge/status.json 2>/dev/null || true')
+    if not raw.strip():
+        return False
+    status = json.loads(raw)
+    links = status.get('links', [])
+    return not status.get('error') and len(links) == 2 and all(link['Live'] for link in links)
+
 def start():
     sp.check_call(['docker','exec','-d','nm-router','sh','-c','echo $$ >/tmp/nmpid; exec /tmp/nm >/tmp/nm.log 2>&1'])
-    wait(lambda:sh('test -s /var/run/net-merge/status.json && echo yes || true'))
-    assert not state()['error'],state()['error']
+    wait(both_live)
 
 def signal(sig):
     sh('kill -'+sig+' $(cat /tmp/nmpid)')
@@ -36,6 +44,7 @@ def stop():
 
 if __name__=='__main__':
     if not sh('test -s /var/run/net-merge/status.json && echo yes || true'): start()
+    else: wait(both_live)
     fw=sh('nft list table inet fw4')
     assert route()==route('router')=={'2','3'}
     print("LAN + local split OK",flush=True)

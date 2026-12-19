@@ -46,7 +46,7 @@ func TestOptionalRules(t *testing.T) {
 			}
 			return nil
 		})
-		if err != nil || fw.features != want || !strings.Contains(fw.body, "meta l4proto udp ct mark 0 return") ||
+		if err != nil || fw.features != want || !fw.live.blockUDP || !strings.Contains(fw.body, "ct mark 0 meta l4proto @blocked_l4 return") ||
 			!strings.Contains(fw.body, "jump select4") || !strings.Contains(fw.pick, "flush chain") {
 			t.Fatalf("want %+v, got %+v, %v", want, fw.features, err)
 		}

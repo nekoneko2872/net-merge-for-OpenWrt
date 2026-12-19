@@ -2,6 +2,8 @@
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+DOWNLOAD = bytes(8 << 20)  # immutable payload shared by concurrent lab requests
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
@@ -10,7 +12,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        body = bytes(8 << 20) if self.path.startswith('/__down') else sys.argv[1].encode()
+        body = DOWNLOAD if self.path.startswith('/__down') else sys.argv[1].encode()
         self.send_response(200)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
