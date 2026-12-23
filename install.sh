@@ -24,6 +24,12 @@ report_optional() {
 	fi
 }
 
+# Match the runtime updater's target as well as the CPU family.
+platform_ok() {
+	[ "$(cat "$1")" = aarch64_cortex-a53 ] || return 1
+	grep -qxE 'DISTRIB_TARGET=(qualcommax/ipq807x|"qualcommax/ipq807x"|'"'"'qualcommax/ipq807x'"'"')' "$2"
+}
+
 install_net_merge() {
 	check_only=0
 	case "${1:-}" in
@@ -33,8 +39,8 @@ install_net_merge() {
 	esac
 	[ "$#" -le 1 ] || { echo '使い方: sh install.sh [--check]' >&2; return 2; }
 	[ "$(id -u)" = 0 ] || { echo 'root で実行してください。' >&2; return 1; }
-	grep -qx 'aarch64_cortex-a53' /etc/apk/arch || {
-		echo 'この APK は aarch64_cortex-a53 用です。' >&2
+	platform_ok /etc/apk/arch /etc/openwrt_release || {
+		echo 'この APK は qualcommax/ipq807x (aarch64_cortex-a53) 用です。' >&2
 		return 1
 	}
 	# Leave headroom over the released APKs' payload and download sizes.

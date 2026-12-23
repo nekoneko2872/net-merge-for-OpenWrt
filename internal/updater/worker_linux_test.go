@@ -20,7 +20,7 @@ func TestScheduleAndApprovals(t *testing.T) {
 	}
 	remoteReads, installs := 0, 0
 	var remoteError error
-	w := worker{filepath.Join(t.TempDir(), "run"), func() time.Time { return now }, func() (string, error) { return local, nil }, func() (candidate, error) { remoteReads++; return c, remoteError }, func(c candidate) error { installs++; local = c.Version; return nil }}
+	w := worker{filepath.Join(t.TempDir(), "run"), func() time.Time { return now }, func() (string, error) { return local, nil }, func() (candidate, error) { remoteReads++; return c, remoteError }, func(c candidate) error { installs++; local = c.Version; return nil }, serviceMonitor{}}
 	if w.periodic() <= 0 || w.load().Phase != "ready" || w.load().Installed != local || installs != 0 || remoteReads != 1 {
 		t.Fatal(w.load(), installs, remoteReads)
 	}

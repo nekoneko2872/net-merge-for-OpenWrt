@@ -18,6 +18,55 @@ const readUpdate = () => updateStatus().catch(() => null);
 const rate = v => (v / 125000).toFixed(2) + ' Mbit/s';
 const size = v => (v / 1048576).toFixed(2) + ' MiB';
 const names = value => Array.isArray(value) ? value : String(value || '').trim().split(/\s+/).filter(Boolean);
+// Keep router-wide firewall settings read-only. Missing permissions, an empty
+// defaults section, or unknown values are "unknown", never evidence of no offload.
+const readDefaults = rpc.declare({ object: 'uci', method: 'get', params: ['config', 'type'], expect: { values: {} }, reject: true });
+function configuredOffload(defaults) {
+	if (!defaults) return 'unknown';
+	const flag = x => x == null ? false : /^(1|on|true|yes)$/i.test(x) ? true :
+		/^(0|off|false|no)$/i.test(x) ? false : null;
+	const sw = flag(defaults.flow_offloading), hw = flag(defaults.flow_offloading_hw);
+	if (sw === false) return 'off';
+	if (sw == null || hw == null) return 'unknown';
+	return hw ? 'hardware' : 'software';
+}
+function capNote(mode, links) {
+	if (!links.some(l => l.Capped) || mode === 'off') return '';
+	return mode === 'unknown' ? _('Bandwidth caps are configured. Could not verify firewall offloading settings.') :
+		mode === 'hardware' ? _('Hardware flow offloading is configured. Offloaded traffic may bypass bandwidth caps.') :
+			_('Software flow offloading is configured. Offloaded traffic may bypass bandwidth caps.');
+}
+// Cross-check enabled slots, not the two families of a single slot. Never
+// guess a missing/down device from a configured lower-layer interface name.
+function conflictingWAN(id, name, rows, ipv6, deviceOf) {
+	if (!name) return '';
+	const dev = deviceOf(name);
+	for (const r of rows) {
+		if (!r.enabled || r.id === id) continue;
+		for (const other of ipv6 ? [r.v4, r.v6] : [r.v4])
+			if (other && (name === other || (dev && dev === deviceOf(other)))) return other;
+	}
+	return '';
+}
+function diagnosticText(l) {
+	const labels = { up: _('Up'), down: _('Down'), off: _('Disabled in settings'),
+		pending: _('Waiting for probe'), 'no-path': _('No usable path') };
+	const reasons = { adaptive: _('Adaptive selection'), weighted: _('Manual weight'), standby: _('Standby priority'),
+		'auto-pause': _('Auto Pause'), normal: _('Normal routing'), 'no-path': labels['no-path'],
+		pending: labels.pending, down: labels.down };
+	const out = [l.Name + ': ' + _('New IPv4 flows') + ': ' + (reasons[l.IPv4Policy] || '—')];
+	(l.Probe || []).forEach((p, f) => {
+		let line = (f === 0 ? 'IPv4: ' : 'IPv6: ') + (labels[p.State] || '—');
+		if (p.State === 'up' || p.State === 'down' || p.State === 'pending') {
+			if (Number(p.RTT) > 0)
+				line += ' · RTT ' + p.RTT.toFixed(1) + ' ms · ' + _('Jitter') + ' ' + p.Jitter.toFixed(1) + ' ms';
+			line += ' · ' + _('Consecutive misses') + ': ' + p.Misses + ' · ' + _('Last success') + ': ' +
+				(p.LastOK > 0 ? new Date(p.LastOK * 1000).toLocaleTimeString() : '—');
+		}
+		out.push(line);
+	});
+	return out.join('\n');
+}
 function capabilityNotes(d) {
 	if (!d.running || d.error) return d.error || '';
 	const notes = [];
@@ -76,8 +125,14 @@ function updatePanel(initial, grants) {
 		installed: _('Update installed. Reload this page to use the new version.'),
 		error: _('Update failed')
 	};
+	const runtimeLabels = {
+		verified: _('The installed controller responded after the update.'),
+		not_running_before: _('The controller was not running before the update. No start was requested.'),
+		unknown: _('The controller state before installation could not be checked.'),
+		unconfirmed: _('The packages are installed but controller recovery was not confirmed. Check Status and logread before taking further action.')
+	};
 	const info = E('p', { role: 'status' }), versions = E('p'), last = E('p'), feedback = E('p', { role: 'status' });
-	let state = null, pending = false, reading = false, generation = 0;
+	let state = null, pending = false, reading = false, generation = 0, nextRead = 0;
 
 	function permitted(method) {
 		if (!state || !Object.hasOwn(labels, state.phase) || pending ||
@@ -93,20 +148,23 @@ function updatePanel(initial, grants) {
 	function draw(value) {
 		state = value;
 		set(info, state && Object.hasOwn(labels, state.phase) ?
-			labels[state.phase] + (state.phase === 'error' && state.error ? ': ' + state.error : '') :
+			labels[state.phase] + (state.phase === 'installed' && Object.hasOwn(runtimeLabels, state.runtime) ? ' ' + runtimeLabels[state.runtime] : '') + (state.phase === 'error' && state.error ? ': ' + state.error : '') :
 			_('Update status unavailable'));
 		set(versions, _('Installed: %s · Latest stable: %s').format(state?.installed || '—', state?.latest || '—'));
 		set(last, _('Last checked: %s').format(Number(state?.checked) > 0 ?
 			new Date(state.checked * 1000).toLocaleString() : '—'));
 		buttons();
 	}
-	async function refresh() {
-		if (reading || pending || document.hidden) return;
+	async function refresh(force) {
+		if (reading || pending || document.hidden || (!force && Date.now() < nextRead)) return;
 		const before = generation;
 		reading = true;
 		try {
 			const value = await readUpdate();
-			if (before === generation) draw(value);
+			if (before === generation) {
+				draw(value);
+				nextRead = Date.now() + (!value || value.phase === 'checking' || value.phase === 'installing' ? 2000 : 60000);
+			}
 		} finally { reading = false; }
 	}
 	async function run(method) {
@@ -133,13 +191,15 @@ function updatePanel(initial, grants) {
 		} finally {
 			pending = false;
 			buttons();
-			await refresh();
+			nextRead = 0;
+			await refresh(true);
 		}
 	}
 	const check = E('button', { type: 'button', class: 'btn cbi-button', click: () => run('update_check') }, [_('Check now')]);
 	const install = E('button', { type: 'button', class: 'btn cbi-button cbi-button-action', click: () => run('update_install') }, [_('Install update')]);
 	draw(initial);
-	poll.add(refresh, 5);
+	nextRead = Date.now() + (!initial || initial.phase === 'checking' || initial.phase === 'installing' ? 2000 : 60000);
+	poll.add(() => refresh(false), 2);
 	return E('div', { class: 'cbi-section' }, [
 		E('h3', {}, [_('Software updates')]), info, versions, last,
 		E('p', {}, [_('GitHub is checked every 12 hours. Updates are only installed when you confirm.')]),
@@ -151,7 +211,8 @@ return view.extend({
 	load() {
 		return Promise.all([uci.load('net-merge'), network.getNetworks(), status().catch(e => ({ fetch_error: e.message || _('Status unavailable') })),
 			readUpdate(), Promise.all(['update_check', 'update_install'].map(method =>
-				canCall('ubus', 'net-merge', method).catch(() => false)))]);
+				canCall('ubus', 'net-merge', method).catch(() => false))),
+			readDefaults('firewall', 'defaults').then(sections => configuredOffload(Object.values(sections)[0])).catch(() => 'unknown')]);
 	},
 
 	render(data) {
@@ -239,6 +300,7 @@ return view.extend({
 
 		const w = m.section(form.GridSection, 'uplink', _('WAN interfaces'),
 			_('Use the same priority to share new connections. For a backup WAN, use a higher number (e.g. main 1, backup 2). Limits drop packets above the cap; 0 means unlimited.'));
+		w.description += ' ' + _('Device aliases of disconnected WANs cannot be checked until they reconnect.');
 		w.anonymous = true;
 		w.addremove = true;
 		function option(type, key, title, def, datatype, modal) {
@@ -267,6 +329,40 @@ return view.extend({
 				if (current && !networks.has(current)) input.value(current);
 			}
 		};
+		const currentField = (section, id, key) => {
+			const opt = section.children.find(o => o.option === key);
+			// LuCI Flag.formvalue() returns its disabled value when the
+			// grid has no input element (read-only cells, another modal).
+			return opt?.getUIElement(id) ? opt.formvalue(id) : cfg(id, key);
+		};
+		const ipv6On = () => String(currentField(s, 'main', 'ipv6') ?? '0') === '1';
+		const l3 = name => {
+			const n = networks.get(name);
+			return n?.isUp() ? n.getL3Device()?.getName() : null;
+		};
+		const otherWAN = (section, id, name) => {
+			if (String(currentField(section, id, 'enabled') ?? '1') === '0') return '';
+			const rows = w.cfgsections().map(r => ({ id: r, enabled: String(currentField(w, r, 'enabled') ?? '1') !== '0',
+				v4: currentField(w, r, 'network'), v6: currentField(w, r, 'network6') }));
+			return conflictingWAN(id, name, rows, ipv6On(), l3);
+		};
+		// Grid fields need not have rendered widgets at page save (e.g.
+		// enabling IPv6 with previously staged network6 values). Validate
+		// the *parsed* UCI model before LuCI can send it to the router.
+		const parseMap = m.parse.bind(m);
+		m.parse = (...args) => parseMap(...args).then(result => {
+			const rows = uci.sections('net-merge', 'uplink').map(r => ({ id: r['.name'], enabled: r.enabled !== '0',
+				v4: r.network, v6: r.network6 }));
+			const ipv6 = cfg('main', 'ipv6') === '1';
+			for (const r of rows) {
+				if (!r.enabled) continue;
+				for (const name of ipv6 ? [r.v4, r.v6] : [r.v4]) {
+					const conflict = conflictingWAN(r.id, name, rows, ipv6, l3);
+					if (conflict) throw new TypeError(_('WAN %s conflicts with another enabled WAN (%s).').format(name, conflict));
+				}
+			}
+			return result;
+		});
 		const slot = option(form.Value, 'slot', _('Stable slot'), null, 'range(1,16)', true);
 		slot.rmempty = false;
 		slot.forcewrite = true;
@@ -279,15 +375,18 @@ return view.extend({
 		};
 		slot.validate = (id, value) => w.cfgsections().some(other => other !== id &&
 			Number(cfg(other, 'slot')) === Number(value)) ? _('Choose a unique value.') : true;
-		wan.validate = (id, value) => {
-			if (!value || !networks.has(value)) return _('Choose an existing WAN network.');
+		const validateWAN = key => function(id, value) {
+			if (!value) return key === 'network6' ? true : _('Choose an existing WAN network.');
+			// Preserve a saved USB/dynamic network that is presently absent.
+			if (!networks.has(value) && value !== cfg(id, key)) return _('Choose an existing WAN network.');
+			if (String(currentField(this.section, id, 'enabled') ?? '1') === '0') return true;
 			if (overlapsLAN(value)) return _('Client networks and WANs must not use the same network or device.');
-			return w.cfgsections().some(other => other !== id && cfg(other, 'network') === value) ?
-				_('Choose a unique value.') : true;
+			if (key === 'network6' && !ipv6On()) return true;
+			const conflict = otherWAN(this.section, id, value);
+			return conflict ? _('WAN %s conflicts with another enabled WAN (%s).').format(value, conflict) : true;
 		};
-		wan6.validate = (id, value) => !value ? true :
-			!networks.has(value) ? _('Choose an existing WAN network.') :
-			overlapsLAN(value) ? _('Client networks and WANs must not use the same network or device.') : true;
+		wan.validate = validateWAN('network');
+		wan6.validate = validateWAN('network6');
 		checkOnSave(wan, form.ListValue);
 		checkOnSave(wan6, form.ListValue);
 		checkOnSave(slot, form.Value);
@@ -301,13 +400,16 @@ return view.extend({
 
 		const state = E('strong', { 'role': 'status' }), totals = E('p'), warn = E('p'), logs = E('pre');
 		const lastSeen = E('p'), gameInfo = E('p'), measureInfo = E('p'), actionInfo = E('p', { 'role': 'status' });
-		const plot = graph();
-		const columns = [_('WAN'), _('Status'), _('Download'), _('Upload'), _('RTT'), _('Load'),
+		const plot = graph(), detailText = E('pre', { style: 'white-space:pre-wrap' });
+		const diagnostics = E('details', { toggle: () => {
+			if (diagnostics.open) set(detailText, (current.links || []).map(diagnosticText).join('\n\n'));
+		} }, [E('summary', {}, [_('WAN diagnostics')]), detailText]);
+		const columns = [_('WAN'), _('Status'), _('Download'), _('Upload'), _('RTT (IPv4 / IPv6)'), _('Load'),
 			_('Connections'), _('Received'), _('Sent'), _('Estimated down / up'), _('Planned share of new IPv4 flows')];
 		const table = E('div', { 'class': 'table' },
 			[E('div', { 'class': 'tr table-titles' }, columns.map(c => E('div', { 'class': 'th' }, [c])))]);
 		const rows = new Map();
-		let busy = false, pending = false, last = null, plotted = null, current = {};
+		let busy = false, pending = false, last = null, plotted = null, current = {}, quietUntil = 0;
 		const applyButtons = () => {
 			const blocked = pending || !current.running || current.error || current.measuring || !L.hasViewPermission();
 			measureButton.disabled = !!(blocked || current.measure_ready === false || current.measure_cooldown);
@@ -338,7 +440,7 @@ return view.extend({
 		const panel = E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, [_('Status')]), state, lastSeen, totals, warn,
 			E('p', {}, [_('The planned IPv4 share is not measured traffic. IPv6 uses source prefixes.')]), gameInfo,
-			table, plot.node,
+			table, diagnostics, plot.node,
 			E('div', { 'class': 'cbi-section-actions' }, [measureButton, ' ', resetButton]),
 			measureInfo, actionInfo,
 			E('details', {}, [E('summary', {}, [_('Log')]), logs])
@@ -356,7 +458,8 @@ return view.extend({
 				active ? _('Running') : _('Normal routing'));
 			if (d.time) last = d.time;
 			set(lastSeen, last ? _('Last update: %s').format(new Date(last * 1000).toLocaleTimeString()) : '');
-			set(warn, d.fetch_error || capabilityNotes(d));
+			set(warn, d.fetch_error || [capabilityNotes(d), capNote(data[5], links)].filter(Boolean).join(' / '));
+			if (diagnostics.open) set(detailText, links.map(diagnosticText).join('\n\n'));
 			const gameLink = links.find(l => l.GameShare > 0);
 			set(gameInfo, d.running && !d.error && d.game ? (gameLink ?
 				_('Game Mode: eligible IPv4 UDP prefers %s.').format(gameLink.Name) :
@@ -378,21 +481,25 @@ return view.extend({
 					table.appendChild(E('div', { 'class': 'tr' }, cells));
 				}
 				const values = [l.Name, [l.Live && 'IPv4', l.Live6 && 'IPv6'].filter(Boolean).join(' + ') || _('Down'),
-					rate(l.Rate[0]), rate(l.Rate[1]), l.RTT ? l.RTT.toFixed(1) + ' ms' : '—',
+					rate(l.Rate[0]), rate(l.Rate[1]), (l.Probe || [{ RTT: l.RTT }, {}]).map(p =>
+						p.RTT > 0 ? p.RTT.toFixed(1) + ' ms' : '—').join(' / '),
 					Math.round(l.Load * 100) + '%', d.counts ? l.Connections : '—',
 					size(l.Bytes[0]), size(l.Bytes[1]), l.Capacity.map(rate).join(' / '), (100 * l.Share / 1024).toFixed(1) + '%'];
 				values.forEach((v, i) => set(cells[i], v));
 				sum[0] += l.Rate[0]; sum[1] += l.Rate[1];
 			}
 			set(totals, d.running ? _('Download') + ' ' + rate(sum[0]) + ' / ' + _('Upload') + ' ' +
-				rate(sum[1]) + ' / CPU ' + d.cpu.toFixed(1) + '% / RSS ' + size(d.rss) : '');
+				rate(sum[1]) + ' / ' + _('Router CPU') + ' ' + d.cpu.toFixed(1) + '% / ' + _('Net Merge RSS') + ' ' + size(d.rss) : '');
 			if (d.running && d.time && d.time !== plotted) { plotted = d.time; plot.update(sum); }
 			set(logs, (d.log || []).join('\n'));
 		}
 		function refresh() {
-			if (busy || document.hidden) return Promise.resolve();
+			if (busy || document.hidden || Date.now() < quietUntil) return Promise.resolve();
 			busy = true;
-			return status().then(update).catch(e => update({ fetch_error: e.message || _('Status unavailable') }))
+			return status().then(d => {
+				quietUntil = ['disabled', 'stopped'].includes(d.service_state) ? Date.now() + 15000 : 0;
+				update(d);
+			}).catch(e => update({ fetch_error: e.message || _('Status unavailable') }))
 				.finally(() => { busy = false; });
 		}
 		return m.render().then(node => {

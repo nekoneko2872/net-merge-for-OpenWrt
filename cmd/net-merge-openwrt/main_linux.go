@@ -34,6 +34,8 @@ type Controller struct {
 	samples                        []engine.KernelSample
 	scores                         []engine.KernelScore
 	last, refresh, write, measured time.Time
+	nextLearnCheck, nextStatusTry  time.Time
+	statusWriter                   func(string, []byte) error // nil uses atomicWrite
 	cpu, idle                      uint64
 	log                            []string
 	learned                        engine.LearnedBandwidth
@@ -60,9 +62,19 @@ func loadLearning() engine.LearnedBandwidth {
 	}
 	return v
 }
+
+// Bound snapshot exports separately from writes. An idle scheduler may never
+// have a dirty snapshot; do not re-export it every two-second sampling tick.
+func (d *Controller) learningCheckDue(now time.Time) bool {
+	if now.Sub(d.write) < 6*time.Hour || now.Before(d.nextLearnCheck) {
+		return false
+	}
+	d.nextLearnCheck = now.Add(time.Minute)
+	return true
+}
 func (d *Controller) persist() {
 	now := time.Now()
-	if now.Sub(d.write) < 6*time.Hour {
+	if !d.learningCheckDue(now) {
 		return
 	}
 	data := d.sched.ExportLearning()
@@ -85,7 +97,6 @@ func (d *Controller) persist() {
 	if !dirty {
 		return
 	}
-	d.write = now
 	b, e := json.Marshal(data)
 	if e == nil {
 		e = atomicWrite(learnFile, b)
@@ -94,6 +105,7 @@ func (d *Controller) persist() {
 		d.note("learning: " + e.Error())
 		return
 	}
+	d.write = now
 	d.learned = data
 }
 func (d *Controller) reset() {
@@ -103,6 +115,7 @@ func (d *Controller) reset() {
 	}
 	d.learned = engine.LearnedBandwidth{}
 	d.write = time.Time{}
+	d.nextLearnCheck = time.Time{}
 	for _, l := range d.topo.Links {
 		l.Base = [2]float64{}
 	}
@@ -118,12 +131,52 @@ func (d *Controller) reset() {
 func (d *Controller) updateTopology(t Topology) {
 	old := d.topo
 	changed := d.sched == nil || len(old.Links) != len(t.Links)
+	// Jobs point at the stable Link object: a renewal on one family must not
+	// cancel pending probes or erase the other family's health/RTT history.
+	var previous [maxLinks + 1]*Link
+	for _, l := range old.Links {
+		previous[l.ID] = l
+	}
 	for i, l := range t.Links {
-		if i >= len(old.Links) || old.Links[i].Key != l.Key || !reflect.DeepEqual(l.Paths, old.Links[i].Paths) {
+		prev := previous[l.ID]
+		if prev == nil || prev.Policy != l.Policy {
 			changed = true
 			continue
 		}
-		t.Links[i] = old.Links[i]
+		if i >= len(old.Links) || old.Links[i] != prev || prev.Key != l.Key {
+			changed = true
+		}
+		for f, p := range l.Paths {
+			was := prev.Paths[f]
+			if reflect.DeepEqual(p, was) {
+				continue
+			}
+			// Prefix membership can change without the egress or probe source
+			// changing. In that case only the IPv6 classification rules change.
+			if p.Dev != was.Dev || p.Index != was.Index || p.GW != was.GW || p.IP != was.IP {
+				if j := d.probes.pending[l.ID][f]; j != nil {
+					j.cancel()
+					d.probes.pending[l.ID][f] = nil
+				}
+				prev.Health[f] = Health{}
+				if f == 0 {
+					changed = true
+					if d.results != nil {
+						d.cancel()
+						d.results = nil
+					}
+					prev.Base = [2]float64{}
+				}
+			}
+			if p.Dev != was.Dev || p.Index != was.Index {
+				// Aggregate byte counters may now span a different set of devices.
+				prev.Rate = [2]float64{}
+				prev.Sampled = time.Time{}
+			}
+			prev.Paths[f] = p
+		}
+		prev.Key = l.Key
+		t.Links[i] = prev
 	}
 	d.topo = t
 	if !changed {
@@ -142,6 +195,15 @@ func (d *Controller) updateTopology(t Topology) {
 		ns = append(ns, n)
 	}
 	prev := d.learned
+	// v0.1.4 persisted a combined v4+v6 path key even though these are v4
+	// capacity samples. Keep all five v4 identity components for migration.
+	prev.Links = append([]engine.LearnedLink(nil), prev.Links...)
+	for i, e := range prev.Links {
+		parts := strings.SplitN(e.Name, "/", 8)
+		if len(parts) == 8 {
+			prev.Links[i].Name = strings.Join(parts[:5], "/") + "///"
+		}
+	}
 	if d.sched != nil {
 		current := d.sched.ExportLearning()
 		// Keep recent in-memory estimates when another WAN comes or goes.
@@ -228,7 +290,8 @@ func (d *Controller) step(ctx context.Context) error {
 	if d.results == nil {
 		d.persist()
 	}
-	return d.status(source, "")
+	d.publishStatus(source, "")
+	return nil
 }
 
 // Rescore with dt=0 on a live/dead transition: do not double-count the
@@ -236,7 +299,7 @@ func (d *Controller) step(ctx context.Context) error {
 func (d *Controller) rescore(source string, dt time.Duration) error {
 	t := d.topo
 	for i, l := range t.Links {
-		d.samples[i] = engine.KernelSample{Name: l.Key, Rate: l.Rate, Limit: l.Limit, Baseline: l.Base, RTT: l.Health[0].RTT, Jitter: l.Health[0].Jitter, Missed: l.Health[0].Missed, Priority: l.Priority, Live: l.Health[0].Live, Connections: l.Connections, NoCounts: source == ""}
+		d.samples[i] = engine.KernelSample{Name: l.Key, Rate: l.Rate, Limit: l.Limit, Baseline: l.Base, RTT: l.Health[0].RTT, RTTAt: l.Health[0].Last, Jitter: l.Health[0].Jitter, Missed: l.Health[0].Missed, Priority: l.Priority, Live: l.Health[0].Live, Connections: l.Connections, NoCounts: source == ""}
 		l.Base = [2]float64{}
 	}
 	d.sched.KernelScores(dt, d.samples, d.scores)
@@ -244,6 +307,25 @@ func (d *Controller) rescore(source string, dt time.Duration) error {
 		l.Score = d.scores[i]
 	}
 	return d.fw.sync(d.c, t)
+}
+
+// LuCI telemetry lives on tmpfs. An unwritable snapshot must neither stop
+// nft watchdog refresh nor withdraw healthy links. Keep attempts bounded.
+func (d *Controller) publishStatus(source, problem string) {
+	now := time.Now()
+	if now.Before(d.nextStatusTry) {
+		return
+	}
+	if err := d.status(source, problem); err != nil {
+		if d.nextStatusTry.IsZero() {
+			msg := "status snapshot: " + err.Error()
+			d.note(msg)
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		d.nextStatusTry = now.Add(10 * time.Second)
+	} else {
+		d.nextStatusTry = time.Time{}
+	}
 }
 func (d *Controller) status(source, problem string) error {
 	type row struct {
@@ -254,10 +336,13 @@ func (d *Controller) status(source, problem string) error {
 		Bytes            [2]uint64
 		Connections, UDP int64
 		Share, GameShare int
+		Probe            [2]probeStatus
+		IPv4Policy       string
+		Capped           bool
 	}
 	rows := []row{}
 	for _, l := range d.topo.Links {
-		rows = append(rows, row{l.Name, l.Paths[0].Dev, l.Health[0].Live, l.Health[1].Live, float64(l.Health[0].RTT) / 1e6, l.Score.Load, l.Rate, l.Score.Capacity, l.Total, l.Connections, l.UDP, l.Share, l.GameShare})
+		rows = append(rows, row{l.Name, l.Paths[0].Dev, l.Health[0].Live, l.Health[1].Live, float64(l.Health[0].RTT) / 1e6, l.Score.Load, l.Rate, l.Score.Capacity, l.Total, l.Connections, l.UDP, l.Share, l.GameShare, [2]probeStatus{probeSnapshot(l, 0, true), probeSnapshot(l, 1, d.c.IPv6)}, selectionReason(d.c, d.topo, l), l.Limit[0] > 0 || l.Limit[1] > 0})
 	}
 	var cpu float64
 	if data, e := os.ReadFile("/proc/stat"); e == nil {
@@ -297,7 +382,11 @@ func (d *Controller) status(source, problem string) error {
 	if e != nil {
 		return e
 	}
-	return atomicWrite(runDir+"/status.json", b)
+	write := d.statusWriter
+	if write == nil {
+		write = atomicWrite
+	}
+	return write(runDir+"/status.json", b)
 }
 func (d *Controller) measureCooldown() time.Duration {
 	return 5*time.Minute - time.Since(d.measured)
@@ -395,7 +484,7 @@ func run() error {
 	backoff := func(err error) {
 		d.note(err.Error())
 		d.cleanup()
-		d.status("", err.Error())
+		d.publishStatus("", err.Error())
 		d.refresh = time.Time{}
 		delay = min(30*time.Second, 2*delay)
 		next = time.Now().Add(delay)
@@ -423,7 +512,7 @@ func run() error {
 				source := d.counts.apply(d.topo)
 				err := d.rescore(source, 0)
 				if err == nil {
-					err = d.status(source, "")
+					d.publishStatus(source, "")
 				}
 				if err != nil {
 					backoff(err)

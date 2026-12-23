@@ -37,6 +37,19 @@ func (l linkState) String() string {
 
 type slotAddr struct{ ip4, ip6 net.IP }
 
+// kernelLearning tracks passive evidence separately from the last capacity
+// estimate. All fields are protected by the scheduler lock and are RAM-only.
+type kernelLearning struct {
+	window, lastProbe       time.Time
+	previousMin, currentMin time.Duration
+	direction               [2]struct {
+		stale  time.Duration
+		since  time.Time
+		peak   float64
+		probes uint8
+	}
+}
+
 // Slot is a NIC plus its live counters. Counters are atomic so the data path never takes a lock.
 type Slot struct {
 	Name  string
@@ -51,6 +64,7 @@ type Slot struct {
 	limit                 atomic.Pointer[limitPair] // nil = unlimited; see limit.go
 
 	// guarded by Scheduler.mu
+	kernelLearn      kernelLearning
 	learnProfile     string
 	weight           [2]float64
 	present          bool
@@ -294,6 +308,7 @@ func (s *Scheduler) Update(nics []nics.Nic) {
 				changed = !old.ip6.Equal(na.ip6)
 			}
 			if changed {
+				found.kernelLearn = kernelLearning{}
 				found.state[f] = stateUnknown
 				found.lastProbe[f], found.downUntil[f] = time.Time{}, time.Time{}
 				found.peak[f] = 0

@@ -12,6 +12,7 @@ type KernelSample struct {
 	Live        bool
 	Rate, Limit [2]float64    // bytes/s
 	RTT, Jitter time.Duration // Handshake RTT and smoothed change between successful probes.
+	RTTAt       time.Time     // last successful probe; repeated readings are not independent evidence
 	Missed      int           // Consecutive failed probes; not a packet-loss percentage.
 	Priority    int           // Lower tiers are preferred by the controller.
 	Connections int64
@@ -50,13 +51,15 @@ func (s *Scheduler) KernelScores(dt time.Duration, samples []KernelSample, out [
 			if b >= minMeasuredPeak {
 				sl.bandwidth[f][d] = b
 				sl.bandwidthSamples[f][d] = 3
+				sl.kernelLearn.direction[d].stale = 0
+				sl.kernelLearn.direction[d].probes = 0
 			}
 		}
-	}
-	if dt > 0 {
-		// Only one physical sample per WAN. An idle slow link does not
-		// become faster merely because another link has a higher peak.
-		s.observeRatesLocked(f, dt.Seconds())
+		if !a.Live {
+			sl.kernelLearn = kernelLearning{}
+		} else if dt > 0 {
+			sl.observeKernelLink(a, dt)
+		}
 	}
 	// At cold start, compare in the same units even with missing conntrack
 	// counts or only one learned direction. Use peers as a provisional
@@ -90,9 +93,13 @@ func (s *Scheduler) KernelScores(dt time.Duration, samples []KernelSample, out [
 	// health events and reference runs (dt=0) aren't new traffic samples.
 	if dt > 0 {
 		if total := rates[0] + rates[1]; total >= minMeasuredPeak {
+			s.directionIdle[f] = 0
 			s.kernelDownFraction = max(.05, min(.95, rates[0]/total))
-		} else if s.directionIdle[f] >= 3*time.Second {
-			s.kernelDownFraction = .5
+		} else {
+			s.directionIdle[f] += dt
+			if s.directionIdle[f] >= 3*time.Second {
+				s.kernelDownFraction = .5
+			}
 		}
 	}
 	down := s.kernelDownFraction

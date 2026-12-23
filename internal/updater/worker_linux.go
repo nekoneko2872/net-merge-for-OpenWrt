@@ -27,6 +27,7 @@ type state struct {
 	Checked   int64  `json:"checked,omitempty"`
 	Attempt   int64  `json:"attempt,omitempty"`
 	Ticket    string `json:"ticket,omitempty"`
+	Runtime   string `json:"runtime,omitempty"` // last install verification, not live status
 	Error     string `json:"error,omitempty"`
 }
 
@@ -36,6 +37,7 @@ type worker struct {
 	local  func() (string, error)
 	remote func() (candidate, error)
 	apply  func(candidate) error
+	health serviceMonitor
 }
 
 func (w worker) lock() (*os.File, error) {
@@ -109,6 +111,9 @@ func (w worker) process(s state, installing bool) error {
 	if e != nil {
 		return w.fail(s, e)
 	}
+	if s.Installed != installed {
+		s.Runtime = ""
+	}
 	s.Installed = installed
 	c, e := w.remote()
 	if e != nil {
@@ -124,10 +129,13 @@ func (w worker) process(s state, installing bool) error {
 		if n <= 0 || s.Ticket == "" || s.Ticket != c.ticket() {
 			return w.fail(s, errors.New("release changed; check again before installing"))
 		}
+		before := w.health.before()
+		s.Runtime = ""
 		if e = w.apply(c); e != nil {
 			return w.fail(s, e)
 		}
 		s.Phase, s.Installed, s.Ticket = "installed", c.Version, ""
+		s.Runtime = w.health.after(before)
 	} else if n > 0 {
 		s.Phase, s.Ticket = "ready", c.ticket()
 	} else {
@@ -200,7 +208,7 @@ func (w worker) periodic() time.Duration {
 // Command is called before entering the controller, so update checks never
 // change WAN rules or consult the load-balancing enable/autostart settings.
 func Command(mode string) error {
-	w := worker{runDir, time.Now, installedVersion, latest, install}
+	w := worker{runDir, time.Now, installedVersion, latest, install, newServiceMonitor()}
 	switch mode {
 	case "update-check", "update-install":
 		reason, e := w.launch(mode == "update-install", os.Stdin)

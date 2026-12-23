@@ -4,6 +4,63 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+msgid "Bandwidth caps are configured. Could not verify firewall offloading settings."
+msgstr "帯域制限を設定しています。ファイアウォールのオフロード設定を取得できませんでした。"
+
+msgid "Hardware flow offloading is configured. Offloaded traffic may bypass bandwidth caps."
+msgstr "ハードウェアのフローオフロードが設定されています。オフロードされた通信には帯域制限が効かない場合があります。"
+
+msgid "Software flow offloading is configured. Offloaded traffic may bypass bandwidth caps."
+msgstr "ソフトウェアのフローオフロードが設定されています。オフロードされた通信には帯域制限が効かない場合があります。"
+
+msgid "Up"
+msgstr "疎通あり"
+
+msgid "Waiting for probe"
+msgstr "疎通確認待ち"
+
+msgid "No usable path"
+msgstr "利用できる経路なし"
+
+msgid "Adaptive selection"
+msgstr "自動配分"
+
+msgid "Manual weight"
+msgstr "手動ウェイト"
+
+msgid "Standby priority"
+msgstr "低い優先度のため待機"
+
+msgid "New IPv4 flows"
+msgstr "新規IPv4接続の扱い"
+
+msgid "Jitter"
+msgstr "ジッタ"
+
+msgid "Consecutive misses"
+msgstr "連続失敗"
+
+msgid "Last success"
+msgstr "最終成功"
+
+msgid "WAN %s conflicts with another enabled WAN (%s)."
+msgstr "WAN %s は、別の有効なWAN（%s）と回線が重複しています。"
+
+msgid "WAN diagnostics"
+msgstr "WAN別の疎通確認と選択理由"
+
+msgid "RTT (IPv4 / IPv6)"
+msgstr "RTT（IPv4 / IPv6）"
+
+msgid "Router CPU"
+msgstr "ルーター全体のCPU"
+
+msgid "Net Merge RSS"
+msgstr "Net MergeのRSS"
+
+msgid "Device aliases of disconnected WANs cannot be checked until they reconnect."
+msgstr "未接続のWANが他のWANと同じデバイスを使うかは、再接続するまで判定できません。"
+
 msgid "Download and upload history"
 msgstr "下り・上り速度の履歴"
 
@@ -336,3 +393,15 @@ msgstr "ソフトウェア更新"
 
 msgid "GitHub is checked every 12 hours. Updates are only installed when you confirm."
 msgstr "12時間ごとにGitHubで最新版を確認します。自動インストールはしません。"
+
+msgid "The installed controller responded after the update."
+msgstr "更新後に新版コントローラーの応答を確認しました。"
+
+msgid "The controller was not running before the update. No start was requested."
+msgstr "更新前はコントローラーが停止していたため、起動操作は行っていません。"
+
+msgid "The controller state before installation could not be checked."
+msgstr "更新前の稼働状態を取得できず、サービスの復帰を確認できませんでした。"
+
+msgid "The packages are installed but controller recovery was not confirmed. Check Status and logread before taking further action."
+msgstr "パッケージは導入済みですが、コントローラーの復帰を確認できません。再導入せず、状態画面と logread を確認してください。"

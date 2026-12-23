@@ -190,6 +190,36 @@ add rule inet net_merge caps ip daddr 198.18.0.42 udp dport 34219 ct mark 0x4e4d
 	if count("qa_observe", "offered") != offered+1 {
 		t.Fatal("restored link / open UDP gate did not take new connection")
 	}
+	// Remove B's *device*, as on USB hot-unplug (not merely a lost probe).
+	// Update overlapping local prefixes at the same time. The named sets must
+	// implement the new bypass and the active cap/counter on A must survive.
+	admittedBefore := count("net_merge", "qa_admitted")
+	b.Paths[0] = Path{}
+	b.Health[0] = Health{}
+	topo.Local[0] = []string{"198.18.0.0/24", "198.18.0.42/32"}
+	sync()
+	run("nft", "get", "element", "inet", "net_merge", "wan_ifaces", "{", "\"lo\"", "}")
+	if count("net_merge", "qa_admitted") != admittedBefore {
+		t.Fatal("USB removal reset cap-chain state")
+	}
+	unmarkedBefore := count("qa_observe", "unmarked")
+	burst(1)
+	if count("qa_observe", "unmarked") != unmarkedBefore+1 {
+		t.Fatal("new local prefix not excluded")
+	}
+	b.Paths[0] = Path{Index: 3, Dev: "hot_wan"}
+	b.Health[0] = Health{Live: true}
+	topo.Local[0] = nil
+	sync()
+	run("nft", "get", "element", "inet", "net_merge", "wan_ifaces", "{", "\"hot_wan\"", "}")
+	if count("net_merge", "qa_admitted") != admittedBefore {
+		t.Fatal("USB recovery reset cap-chain state")
+	}
+	markBefore := count("qa_observe", "offered")
+	burst(1)
+	if count("qa_observe", "offered") != markBefore+1 {
+		t.Fatal("withdrawn local prefix still excluded")
+	}
 	if err := fw.remove(); err != nil {
 		t.Fatal(err)
 	}

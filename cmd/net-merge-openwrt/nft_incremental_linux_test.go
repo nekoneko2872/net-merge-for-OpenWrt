@@ -108,9 +108,10 @@ func TestNFTStaticPolicySnapshotsAndFailure(t *testing.T) {
 	if !saved.matches(c, top) {
 		t.Fatal("source change requires whole table")
 	}
+	m := membersFor(top)
 	top.Local[0][0] = "10.1.0.0/16"
-	if saved.matches(c, top) {
-		t.Fatal("aliased local prefix")
+	if !saved.matches(c, top) || m.matches(top) {
+		t.Fatal("prefix change must affect membership only")
 	}
 	top.Local[0][0] = "192.168.1.0/24"
 	top.Links[1].Limit[1] = 42
@@ -158,5 +159,56 @@ func BenchmarkNftStaticGuard(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestNFTTopologyMembersCommitAtomically(t *testing.T) {
+	c, top := incrementalCase()
+	var fw Firewall
+	var script string
+	calls := 0
+	capture := func(s string) error { calls++; script = s; return nil }
+	if e := fw.install(c, top, "", choices(c, top), capture); e != nil {
+		t.Fatal(e)
+	}
+	// Snapshot must be detached from a caller which mutates in place.
+	top.Links[1].Paths = [2]Path{}
+	top.Links[1].Health = [2]Health{}
+	top.LAN[0] = "br-guest"
+	top.Local[0][0] = "172.16.1.0/24"
+	if !fw.base.matches(c, top) || fw.members.matches(top) {
+		t.Fatal("topology is not membership-only")
+	}
+	stamp := fw.last.Add(time.Second)
+	errWanted := errors.New("reject batch")
+	if e := fw.refreshTopology(choices(c, top), livePolicyFor(c, top), top, stamp, func(s string) error { return errWanted }); !errors.Is(e, errWanted) || fw.members.matches(top) {
+		t.Fatal("failed batch committed membership")
+	}
+	// Test a fresh installation followed by one joint delta.
+	c, top = incrementalCase()
+	if e := fw.install(c, top, "", choices(c, top), capture); e != nil {
+		t.Fatal(e)
+	}
+	top.Links[1].Paths = [2]Path{}
+	top.Links[1].Health = [2]Health{}
+	top.LAN[0] = "br-guest"
+	top.Local[0][0] = "172.16.1.0/24"
+	calls = 0
+	stamp = fw.last.Add(time.Second)
+	if e := fw.refreshTopology(choices(c, top), livePolicyFor(c, top), top, stamp, capture); e != nil || calls != 1 {
+		t.Fatal(e, calls)
+	}
+	for _, want := range []string{`lan_ifaces { "br-guest" }`, `wan_ifaces { "wan1" }`, "local4 { 172.16.1.0/24 }", "route4 { 0x4e4d0001 }", "route6 { 0x4e4d0001 }", "flush chain inet net_merge select4"} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("missing %s:\n%s", want, script)
+		}
+	}
+	for _, no := range []string{"delete table", "flush table", "limit rate", "steer", "wan2", "local6"} {
+		if strings.Contains(script, no) {
+			t.Fatalf("unexpected %s:\n%s", no, script)
+		}
+	}
+	if e := fw.refreshTopology(choices(c, top), livePolicyFor(c, top), top, stamp, capture); e != nil || calls != 1 {
+		t.Fatal("unchanged topology called nft", calls, e)
 	}
 }

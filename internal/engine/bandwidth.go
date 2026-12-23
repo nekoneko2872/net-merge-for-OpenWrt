@@ -174,6 +174,7 @@ func (s *Scheduler) ResetLearning() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, sl := range s.slots {
+		sl.kernelLearn = kernelLearning{}
 		sl.peak = [2]float64{}
 		sl.bandwidth = [2][2]float64{}
 		sl.bandwidthSamples = [2][2]uint32{}

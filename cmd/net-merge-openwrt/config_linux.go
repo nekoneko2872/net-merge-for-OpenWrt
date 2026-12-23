@@ -46,21 +46,27 @@ func (p Policy) mark() uint32 { return tag + uint32(p.ID) }
 func (p Policy) table() int   { return routeBase + p.ID }
 
 type Address struct {
-	Address string
-	Mask    int
+	Address   string
+	Mask      int
+	Preferred *int64
+	Valid     *int64
+}
+type delegatedPrefix struct {
+	Address
+	Assigned map[string]Address
 }
 type Route struct {
-	Target, Nexthop string
-	Mask            int
+	Target, Nexthop, Source string
+	Mask                    int
 }
 type Interface struct {
 	Name      string `json:"interface"`
 	Up        bool
-	Device    string    `json:"l3_device"`
-	V4        []Address `json:"ipv4-address"`
-	V6        []Address `json:"ipv6-address"`
-	Delegated []Address `json:"ipv6-prefix"`
-	Routes    []Route   `json:"route"`
+	Device    string            `json:"l3_device"`
+	V4        []Address         `json:"ipv4-address"`
+	V6        []Address         `json:"ipv6-address"`
+	Delegated []delegatedPrefix `json:"ipv6-prefix"`
+	Routes    []Route           `json:"route"`
 }
 type Path struct {
 	Dev, IP, GW string
@@ -80,6 +86,7 @@ type Link struct {
 	Share, GameShare int
 }
 type Health struct {
+	alternateNext           bool
 	Live                    bool
 	Missed                  int
 	RTT, Jitter, LastRawRTT time.Duration
@@ -217,7 +224,7 @@ func parseConfig(values map[string]options) (c Config, err error) {
 	return
 }
 
-func path(n Interface, f int) Path {
+func path(n Interface, f int, pdSource func([]delegatedPrefix, func(netip.Addr) bool) netip.Addr) Path {
 	if !n.Up || !validName(n.Device) {
 		return Path{}
 	}
@@ -225,51 +232,86 @@ func path(n Interface, f int) Path {
 	if e != nil || dev.Flags&net.FlagUp == 0 || dev.Flags&net.FlagLoopback != 0 {
 		return Path{}
 	}
-	p := Path{Dev: n.Device, Index: dev.Index}
+	return pathOnDevice(n, f, dev.Index, pdSource)
+}
+
+// Device lookup is separate so a synthetic netifd dump can exercise the actual
+// address / prefix / default-route selection without configuring the host.
+func pathOnDevice(n Interface, f, index int, pdSource func([]delegatedPrefix, func(netip.Addr) bool) netip.Addr) Path {
+	p := Path{Dev: n.Device, Index: index}
 	addrs := n.V4
 	if f == 1 {
 		addrs = n.V6
 	}
+	var sources []netip.Prefix
+	var probeIP netip.Addr
 	for _, ip := range addrs {
 		a, e := netip.ParseAddr(ip.Address)
-		if e != nil || !a.IsGlobalUnicast() || a.Is6() != (f == 1) || a.Is4In6() {
+		if e != nil || !a.IsGlobalUnicast() || a.Is6() != (f == 1) || a.Is4In6() || a.Zone() != "" {
 			continue
 		}
 		if f == 1 {
-			if a.IsPrivate() {
+			if !global6(a) || !ip.valid() {
 				continue
 			}
-			p.Sources = append(p.Sources, a.String()+"/128")
+			sources = append(sources, netip.PrefixFrom(a, 128))
+			if !ip.preferred() {
+				continue
+			}
 		}
-		if p.IP == "" {
-			p.IP = a.String()
-		}
-	}
-	if p.IP == "" {
-		return Path{}
-	}
-	if f == 1 {
-		for _, addr := range n.Delegated {
-			a, e := netip.ParseAddr(addr.Address)
-			if e == nil && a.Is6() && !a.Is4In6() && a.IsGlobalUnicast() && !a.IsPrivate() && addr.Mask >= 16 && addr.Mask <= 128 {
-				p.Sources = append(p.Sources, netip.PrefixFrom(a, addr.Mask).Masked().String())
+		if !probeIP.IsValid() || f == 1 && a.Compare(probeIP) < 0 {
+			if gw, ok := defaultGateway(n, f, a); ok {
+				probeIP = a
+				p.GW = gw
 			}
 		}
 	}
+	if f == 1 {
+		for _, pd := range n.Delegated {
+			if prefix, ok := pd.Address.prefix(); ok && pd.valid() {
+				sources = append(sources, prefix)
+			}
+		}
+		if !probeIP.IsValid() && len(n.Delegated) > 0 && pdSource != nil {
+			probeIP = pdSource(n.Delegated, func(candidate netip.Addr) bool { _, ok := defaultGateway(n, f, candidate); return ok })
+			if probeIP.IsValid() {
+				var ok bool
+				p.GW, ok = defaultGateway(n, f, probeIP)
+				if !ok {
+					return Path{}
+				}
+			}
+		}
+		p.Sources = canonicalSources(sources)
+	}
+	if !probeIP.IsValid() {
+		return Path{}
+	}
+	p.IP = probeIP.String()
+	return p
+}
+
+func defaultGateway(n Interface, f int, probeIP netip.Addr) (string, bool) {
 	for _, r := range n.Routes {
 		if r.Mask != 0 || r.Target != []string{"0.0.0.0", "::"}[f] {
 			continue
+		}
+		if f == 1 && r.Source != "" {
+			src, err := netip.ParsePrefix(r.Source)
+			if err != nil || !src.Contains(probeIP) {
+				continue
+			}
 		}
 		if r.Nexthop != "" && r.Nexthop != r.Target {
 			a, e := netip.ParseAddr(r.Nexthop)
 			if e != nil || a.Is6() != (f == 1) || a.IsMulticast() {
 				continue
 			}
-			p.GW = a.String()
+			return a.String(), true
 		}
-		return p
+		return "", true
 	}
-	return Path{}
+	return "", false
 }
 
 func topology(c Config) (Topology, error) {
@@ -283,22 +325,33 @@ func topology(c Config) (Topology, error) {
 	}
 	var t Topology
 	seen := map[string]bool{}
+	lanNames := map[string]string{}
 	for _, name := range c.LAN {
 		n := interfaces[name]
+		if n.Up && validName(n.Device) {
+			lanNames[name] = n.Device
+		}
 		if n.Up && validName(n.Device) && !seen[n.Device] {
 			t.LAN = append(t.LAN, n.Device)
 			seen[n.Device] = true
 		}
 	}
+	var pdLocals map[string][]netip.Addr
+	pdSource := func(delegations []delegatedPrefix, usable func(netip.Addr) bool) netip.Addr {
+		if pdLocals == nil {
+			pdLocals = readPDLocals(lanNames)
+		}
+		return selectPDSource(delegations, pdLocals, usable)
+	}
 	for _, p := range c.WAN {
 		l := &Link{Policy: p}
-		l.Paths[0] = path(interfaces[p.Name], 0)
+		l.Paths[0] = path(interfaces[p.Name], 0, nil)
 		if c.IPv6 {
 			n := p.V6
 			if n == "" {
 				n = p.Name
 			}
-			l.Paths[1] = path(interfaces[n], 1)
+			l.Paths[1] = path(interfaces[n], 1, pdSource)
 		}
 		for i, a := range l.Paths {
 			if a.Dev == "" || i == 1 && a.Dev == l.Paths[0].Dev {
@@ -309,7 +362,7 @@ func topology(c Config) (Topology, error) {
 			}
 			seen[a.Dev] = true
 		}
-		l.Key = fmt.Sprintf("%s/%s/%s/%s/%s/%s/%s/%s", p.Name, p.Profile, l.Paths[0].Dev, l.Paths[0].IP, l.Paths[0].GW, l.Paths[1].Dev, l.Paths[1].IP, l.Paths[1].GW)
+		l.Key = fmt.Sprintf("%s/%s/%s/%s/%s///", p.Name, p.Profile, l.Paths[0].Dev, l.Paths[0].IP, l.Paths[0].GW)
 		t.Links = append(t.Links, l)
 	}
 	return t, localRoutes(&t, c)

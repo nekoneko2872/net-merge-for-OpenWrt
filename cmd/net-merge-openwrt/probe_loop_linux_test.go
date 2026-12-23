@@ -137,7 +137,7 @@ func TestProbeAlternateFamilyAndPeriodicReconcile(t *testing.T) {
 	l.Paths[0] = Path{Index: 2}
 	l.Paths[1] = Path{Index: 2}
 	topo := Topology{Links: []*Link{l}}
-	l.Health[0].Missed = 1
+	l.Health[0].Missed, l.Health[0].alternateNext = 1, true
 	c := Config{Probe: "default", Alternate: "alt", Probe6: "v6", Interval: 5, Misses: 3}
 	names := make(chan string, 2)
 	ps.schedule(t.Context(), c, topo, func(_ context.Context, _ Path, _ uint32, target string) bool { names <- target; return true })

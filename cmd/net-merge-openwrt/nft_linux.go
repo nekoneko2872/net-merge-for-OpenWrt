@@ -92,7 +92,86 @@ func picker(t Topology, weights []int) string {
 	}
 	return "ct mark set numgen random mod 1024 map { " + strings.Join(parts, ", ") + " }"
 }
-func quoted(names []string) string { return "{ \"" + strings.Join(names, "\", \"") + "\" }" }
+
+// Network membership is mutable, unlike the cap and connlimit expressions.
+type members struct {
+	local [2][]string
+	lan   []string
+	wans  [][2]string
+}
+
+func devices(l *Link) (dev [2]string) {
+	for f, p := range l.Paths {
+		if p.Index != 0 && (f == 0 || p.Dev != dev[0]) {
+			dev[f] = p.Dev
+		}
+	}
+	return
+}
+
+func membersFor(t Topology) members {
+	m := members{lan: slices.Clone(t.LAN), local: [2][]string{slices.Clone(t.Local[0]), slices.Clone(t.Local[1])}, wans: make([][2]string, len(t.Links))}
+	for i, l := range t.Links {
+		m.wans[i] = devices(l)
+	}
+	return m
+}
+
+func (m members) matches(t Topology) bool {
+	if !slices.Equal(m.lan, t.LAN) || !slices.Equal(m.local[0], t.Local[0]) || !slices.Equal(m.local[1], t.Local[1]) || len(m.wans) != len(t.Links) {
+		return false
+	}
+	for i, l := range t.Links {
+		if m.wans[i] != devices(l) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m members) wanElements() string {
+	var names []string
+	for _, pair := range m.wans {
+		for _, d := range pair {
+			if d != "" {
+				names = append(names, d)
+			}
+		}
+	}
+	slices.Sort(names)
+	return ifnames(slices.Compact(names))
+}
+
+func ifnames(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	return "\"" + strings.Join(names, "\", \"") + "\""
+}
+
+func (m members) delta(old members) string {
+	var b strings.Builder
+	change := func(name, elements string) {
+		fmt.Fprintf(&b, "flush set %s %s\n", table, name)
+		if elements != "" {
+			fmt.Fprintf(&b, "add element %s %s { %s }\n", table, name, elements)
+		}
+	}
+	if !slices.Equal(m.lan, old.lan) {
+		change("lan_ifaces", ifnames(m.lan))
+	}
+	if !slices.Equal(m.wans, old.wans) {
+		if a, z := m.wanElements(), old.wanElements(); a != z {
+			change("wan_ifaces", a)
+		}
+	}
+	for f, name := range []string{"local4", "local6"} {
+		if !slices.Equal(m.local[f], old.local[f]) {
+			change(name, strings.Join(m.local[f], ", "))
+		}
+	}
+	return b.String()
+}
 
 func choices(c Config, t Topology) string {
 	var b strings.Builder
@@ -194,6 +273,11 @@ func rules(c Config, t Topology, f features) string {
 	if f.timeout {
 		line(" ct timeout udp4 { protocol udp; l3proto ip; policy = { unreplied : %d, replied : %d }; }", min(30, c.UDPTimeout), c.UDPTimeout)
 	}
+	line(" set lan_ifaces { type ifname; }")
+	line(" set wan_ifaces { type ifname; }")
+	// Connected prefixes can overlap (for example, a /128 within a /64).
+	line(" set local4 { type ipv4_addr; flags interval; auto-merge; }")
+	line(" set local6 { type ipv6_addr; flags interval; auto-merge; }")
 	line(" set blocked_l4 { type inet_proto; }")
 	line(" set route4 { type mark; }")
 	line(" set route6 { type mark; }")
@@ -205,11 +289,8 @@ func rules(c Config, t Topology, f features) string {
 	line("  ct direction reply return")
 	line("  meta mark != 0 return")
 	line("  meta l4proto != { tcp, udp } return")
-	for f, nets := range t.Local {
-		for _, prefix := range nets {
-			line("  %s daddr %s return", []string{"ip", "ip6"}[f], prefix)
-		}
-	}
+	line("  ip daddr @local4 return")
+	line("  ip6 daddr @local6 return")
 	line("  ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return")
 	line("  ip6 daddr != 2000::/3 return")
 	line("  udp dport { 53, 67, 68, 546, 547, 5353, 5355 } return")
@@ -232,22 +313,10 @@ func rules(c Config, t Topology, f features) string {
 	}
 	line(" }")
 	line(" chain ingress { type filter hook prerouting priority -145; policy accept;")
-	if len(t.LAN) > 0 {
-		line("  iifname %s meta nfproto @alive jump steer", quoted(t.LAN))
-	}
+	line("  iifname @lan_ifaces meta nfproto @alive jump steer")
 	line(" }")
-	var wan []string
-	for _, l := range t.Links {
-		for _, name := range ruleLinkFor(l).dev {
-			if name != "" {
-				wan = append(wan, name)
-			}
-		}
-	}
 	line(" chain local_out { type route hook output priority -145; policy accept;")
-	if len(wan) > 0 {
-		line("  oifname %s meta nfproto @alive jump steer", quoted(wan))
-	}
+	line("  oifname @wan_ifaces meta nfproto @alive jump steer")
 	line(" }")
 	line(" chain caps { type filter hook postrouting priority -145; policy accept;")
 	for _, l := range t.Links {
@@ -268,32 +337,20 @@ func rules(c Config, t Topology, f features) string {
 // place by the controller. Compare fields, not the formatted table, on ticks.
 type ruleLink struct {
 	mark  uint32
-	dev   [2]string
 	limit [2]float64
 }
 
-func ruleLinkFor(l *Link) ruleLink {
-	out := ruleLink{mark: l.mark(), limit: l.Limit}
-	for f, p := range l.Paths {
-		if p.Index != 0 && (f == 0 || p.Dev != l.Paths[0].Dev) {
-			out.dev[f] = p.Dev
-		}
-	}
-	return out
-}
+func ruleLinkFor(l *Link) ruleLink { return ruleLink{mark: l.mark(), limit: l.Limit} }
 
 type basePolicy struct {
 	ipv6            bool
 	udpMax, timeout int
-	local           [2][]string
-	lan             []string
 	links           []ruleLink
 }
 
 func basePolicyFor(c Config, t Topology) basePolicy {
 	p := basePolicy{ipv6: c.IPv6, udpMax: c.UDPMax, timeout: c.UDPTimeout,
-		local: [2][]string{slices.Clone(t.Local[0]), slices.Clone(t.Local[1])},
-		lan:   slices.Clone(t.LAN), links: make([]ruleLink, len(t.Links))}
+		links: make([]ruleLink, len(t.Links))}
 	for i, l := range t.Links {
 		p.links[i] = ruleLinkFor(l)
 	}
@@ -301,8 +358,7 @@ func basePolicyFor(c Config, t Topology) basePolicy {
 }
 func (p *basePolicy) matches(c Config, t Topology) bool {
 	if p.ipv6 != c.IPv6 || p.udpMax != c.UDPMax || p.timeout != c.UDPTimeout ||
-		!slices.Equal(p.lan, t.LAN) || !slices.Equal(p.local[0], t.Local[0]) ||
-		!slices.Equal(p.local[1], t.Local[1]) || len(p.links) != len(t.Links) {
+		len(p.links) != len(t.Links) {
 		return false
 	}
 	for i, l := range t.Links {
@@ -317,6 +373,7 @@ type Firewall struct {
 	body, pick string
 	live       livePolicy
 	base       basePolicy
+	members    members
 	last       time.Time
 	features
 }
@@ -351,6 +408,7 @@ func (fw *Firewall) remove() error {
 	fw.pick = ""
 	fw.live = livePolicy{}
 	fw.base = basePolicy{}
+	fw.members = members{}
 	return nil
 }
 
@@ -359,7 +417,8 @@ func (fw *Firewall) remove() error {
 func (fw *Firewall) install(c Config, t Topology, prefix, pick string, run func(string) error) error {
 	var err error
 	live := livePolicyFor(c, t)
-	initialize := live.delta(livePolicy{})
+	m := membersFor(t)
+	initialize := m.delta(members{}) + live.delta(livePolicy{})
 	for _, f := range []features{{true, true}, {false, true}, {true, false}, {}} {
 		if fw.body != "" && (f.connlimit && !fw.connlimit || f.timeout && !fw.timeout) {
 			continue
@@ -368,6 +427,7 @@ func (fw *Firewall) install(c Config, t Topology, prefix, pick string, run func(
 		if err = run(prefix + body + initialize + pick); err == nil {
 			fw.features, fw.body, fw.pick, fw.last, fw.live = f, body, pick, time.Now(), live
 			fw.base = basePolicyFor(c, t)
+			fw.members = m
 			return nil
 		}
 	}
@@ -387,12 +447,30 @@ func (fw *Firewall) sync(c Config, t Topology) error {
 		}
 		return fw.install(c, t, script, pick, nft)
 	}
-	return fw.refresh(pick, livePolicyFor(c, t), time.Now(), nft)
+	return fw.refreshTopology(pick, livePolicyFor(c, t), t, time.Now(), nft)
+}
+
+// Snapshot membership only on a topology change; do not re-render or clone
+// prefix lists on every controller tick. Advance the cache only after commit.
+func (fw *Firewall) refreshTopology(pick string, live livePolicy, t Topology, now time.Time, run func(string) error) error {
+	if fw.members.matches(t) {
+		return fw.refresh(pick, live, now, run)
+	}
+	next := membersFor(t)
+	delta := next.delta(fw.members)
+	if err := fw.applyDelta(pick, live, now, run, delta); err != nil {
+		return err
+	}
+	fw.members = next
+	return nil
 }
 
 func (fw *Firewall) refresh(pick string, live livePolicy, now time.Time, run func(string) error) error {
+	return fw.applyDelta(pick, live, now, run, "")
+}
+func (fw *Firewall) applyDelta(pick string, live livePolicy, now time.Time, run func(string) error, membershipDelta string) error {
 	heartbeat := now.Sub(fw.last) > 8*time.Second
-	script := live.delta(fw.live)
+	script := membershipDelta + live.delta(fw.live)
 	if heartbeat {
 		script += "flush set " + table + " alive\nadd element " + table + " alive { ipv4, ipv6 }\n"
 	}

@@ -98,7 +98,7 @@ func (ps *probeSet) schedule(ctx context.Context, c Config, t Topology, probe pr
 				target = c.Probe6
 			} else if l.Probe != "" {
 				target = l.Probe
-			} else if l.Health[f].Missed%2 == 1 {
+			} else if l.Health[f].alternateNext {
 				target = c.Alternate
 			}
 			sub, cancel := context.WithCancel(ctx)
@@ -131,6 +131,7 @@ func (ps *probeSet) apply(r probeResult, c Config) bool {
 	wasLive := h.Live
 	delay := time.Duration(c.Interval) * time.Second
 	if r.ok {
+		h.alternateNext = false
 		raw := r.end.Sub(r.start)
 		if !h.Live || h.RTT == 0 {
 			h.RTT = raw
@@ -143,6 +144,8 @@ func (ps *probeSet) apply(r probeResult, c Config) bool {
 		}
 		h.LastRawRTT, h.Live, h.Last, h.Missed = raw, true, r.end, 0
 	} else {
+		// Rotation must outlive the saturated backoff counter.
+		h.alternateNext = !h.alternateNext
 		h.Missed = min(h.Missed+1, 16)
 		if h.Missed >= c.Misses || r.end.Sub(h.Last) > time.Duration(c.Misses+1)*delay {
 			h.Live = false
