@@ -253,7 +253,7 @@ func (t transaction) apply(c candidate) error {
 		}
 		n := c.Sizes[f]
 		h := strings.TrimPrefix(c.Hashes[f], "sha256:")
-		if n <= 0 || n > limit || len(h) != 64 {
+		if n <= 0 || n > limit || len(h) != 64 || c.AssetIDs[f] == 0 {
 			return fmt.Errorf("missing or unsafe release asset: %s", f)
 		}
 		size += n
@@ -276,7 +276,7 @@ func (t transaction) apply(c candidate) error {
 		if f == keyName {
 			p = filepath.Join(keys, keyName)
 		}
-		if err = t.fetch(downloadBase+c.Tag+"/"+f, p, c.Sizes[f]); err != nil {
+		if err = t.fetch(assetURL(c.AssetIDs[f]), p, c.Sizes[f]); err != nil {
 			return fmt.Errorf("download %s: %w", f, err)
 		}
 		h, err := hashFile(p, c.Sizes[f])

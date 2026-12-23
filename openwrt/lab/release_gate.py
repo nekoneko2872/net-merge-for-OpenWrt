@@ -79,12 +79,12 @@ def bootstrap(bundle, directory, key):
         raise ValueError("SHA256SUMS does not match the verified release")
     ver = bundle["net-merge"]["version"]
     tag = "v" + ver.split("-r")[0]
-    s = (ROOT / "install.sh").read_text()
+    s = (ROOT / "install.sh").read_text(encoding="utf-8")
     for before, after in [
-        ("/download/v0.1.3", "/download/" + tag), ("-0.1.3-r1.apk", "-" + ver + ".apk"),
-        ("check_free_space /tmp 3072", "check_free_space /tmp " + str(1040 + (sum(r["archive_bytes"] for r in bundle.values())+1023)//1024)),
-        ('check_free_space "$overlay" 5376', 'check_free_space "$overlay" ' + str(1024 + (sum(r["installed_size"] for r in bundle.values())+1023)//1024)),
-        ('mkdir keys', f'echo "{sha(sums)}  SHA256SUMS" | sha256sum -c -\n\tmkdir keys'),
+        ("tag=v0.1.5", "tag=" + tag), ("-0.1.5-r1.apk", "-" + ver + ".apk"),
+        ("check_free_space /tmp 2745", "check_free_space /tmp " + str(1040 + (sum(r["archive_bytes"] for r in bundle.values())+1023)//1024)),
+        ('check_free_space "$overlay" 5325', 'check_free_space "$overlay" ' + str(1024 + (sum(r["installed_size"] for r in bundle.values())+1023)//1024)),
+        ('157d263bbb363d8689ab1ee74d2745f1297ae7ac02e28f01d1433ea9ba126df3  SHA256SUMS', sha(sums) + '  SHA256SUMS'),
     ]:
         if before not in s:
             raise ValueError("unexpected bootstrap template")
@@ -110,7 +110,7 @@ def main():
         raise ValueError("expanded payload size outside +/-2,000,000 bytes")
     if args.installer:
         content = bootstrap(new, args.candidate, args.candidate_key)
-        with args.installer.open("x") as f:
+        with args.installer.open("x", encoding="utf-8", newline="\n") as f:
             f.write(content)
         print("Installer SHA-256: " + sha(args.installer), file=sys.stderr)
 

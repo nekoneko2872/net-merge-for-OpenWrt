@@ -30,6 +30,24 @@ platform_ok() {
 	grep -qxE 'DISTRIB_TARGET=(qualcommax/ipq807x|"qualcommax/ipq807x"|'"'"'qualcommax/ipq807x'"'"')' "$2"
 }
 
+download_assets() {
+	api=https://api.github.com/repos/nekoneko2872/net-merge-for-OpenWrt/releases
+	tag=v0.1.5
+	wget -T 15 -O release.json "$api/tags/$tag"
+	[ "$(jsonfilter -i release.json -e '@.tag_name')" = "$tag" ] || {
+		echo 'GitHub のリリース情報を確認できません。' >&2
+		return 1
+	}
+	for file in "$@"; do
+		url=$(jsonfilter -i release.json -e "@.assets[@.name=\"$file\"].url")
+		case "${url##*/}" in
+			''|0*|*[!0-9]*) echo "配布 URL を確認できません: $file" >&2; return 1 ;;
+		esac
+		[ "$url" = "$api/assets/${url##*/}" ] || return 1
+		wget -T 20 --header='Accept: application/octet-stream' -O "$file" "$url"
+	done
+}
+
 install_net_merge() {
 	check_only=0
 	case "${1:-}" in
@@ -46,20 +64,18 @@ install_net_merge() {
 	# Leave headroom over the released APKs' payload and download sizes.
 	overlay=/
 	[ ! -d /overlay/upper ] || overlay=/overlay
-	check_free_space /tmp 3072
-	check_free_space "$overlay" 5376
+	check_free_space /tmp 2745
+	check_free_space "$overlay" 5325
 	report_optional
 	umask 077
 	tmp=$(mktemp -d /tmp/net-merge.XXXXXX)
 	trap 'rm -rf "$tmp"' EXIT
 	trap 'exit 1' HUP INT TERM
 	cd "$tmp"
-	base=https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download/v0.1.3
-	set -- luci-app-net-merge-0.1.3-r1.apk luci-i18n-net-merge-ja-0.1.3-r1.apk net-merge-0.1.3-r1.apk
-	for file in net-merge-public.pem SHA256SUMS "$@"; do
-		wget -O "$file" "$base/$file"
-	done
+	set -- luci-app-net-merge-0.1.5-r1.apk luci-i18n-net-merge-ja-0.1.5-r1.apk net-merge-0.1.5-r1.apk
+	download_assets net-merge-public.pem SHA256SUMS "$@"
 	echo 'bf421770760679bc1c15db95d876cc8c20f9d69aea4c7bb4e17e21d60c852621  net-merge-public.pem' | sha256sum -c -
+	echo '157d263bbb363d8689ab1ee74d2745f1297ae7ac02e28f01d1433ea9ba126df3  SHA256SUMS' | sha256sum -c -
 	[ "$(sha256sum "$@" net-merge-public.pem)" = "$(cat SHA256SUMS)" ] || {
 		echo 'SHA256SUMS と一致しないため中止しました。' >&2
 		return 1

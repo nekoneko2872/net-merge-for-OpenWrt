@@ -2,6 +2,7 @@ package updater
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 )
 
@@ -10,7 +11,7 @@ func stableRelease() release {
 	r := release{Tag: "v0.10.0", Draft: &f, Prerelease: &f}
 	for _, file := range []string{"net-merge-0.10.0-r10.apk", "luci-app-net-merge-0.10.0-r10.apk",
 		"luci-i18n-net-merge-ja-0.10.0-r10.apk", sumsName, keyName} {
-		r.Assets = append(r.Assets, ghAsset{file, "sha256:" + keyPin, 178})
+		r.Assets = append(r.Assets, ghAsset{Name: file, Digest: "sha256:" + keyPin, Size: 178, URL: assetURL(uint64(len(r.Assets) + 1))})
 	}
 	return r
 }
@@ -38,6 +39,31 @@ func TestReleaseAndApproval(t *testing.T) {
 	if e != nil || d.ticket() == c.ticket() {
 		t.Fatal("approval survived changed asset", e)
 	}
+	r.Assets[2].Size--
+	r.Assets[2].URL = assetURL(99)
+	d, e = parsed(r)
+	if e != nil || d.ticket() == c.ticket() {
+		t.Fatal("approval survived asset replacement", e)
+	}
+}
+
+func TestAPIRequests(t *testing.T) {
+	meta, err := fetchArgs(latestURL)
+	if err != nil || !slices.Equal(meta, []string{"-q", "-T", "15", "-O", "-", latestURL}) {
+		t.Fatal(meta, err)
+	}
+	url := "https://api.github.com/repos/nekoneko2872/net-merge-for-OpenWrt/releases/assets/929065460"
+	data, err := fetchArgs(url)
+	if err != nil || !slices.Equal(data, []string{"-q", "-T", "20", "--header=Accept: application/octet-stream", "-O", "-", url}) {
+		t.Fatal(data, err)
+	}
+	for _, bad := range []string{"", "1", "https://example.org/assets/1", assetBase + "0", assetBase + "01", assetBase + "1?x", assetBase + "1/../2", assetBase + "18446744073709551616"} {
+		r := stableRelease()
+		r.Assets[0].URL = bad
+		if _, err := parsed(r); err == nil {
+			t.Errorf("accepted invalid URL %q", bad)
+		}
+	}
 }
 func TestInvalidRelease(t *testing.T) {
 	for n, edit := range map[string]func(*release){
@@ -46,6 +72,7 @@ func TestInvalidRelease(t *testing.T) {
 		"unknown":            func(r *release) { r.Draft = nil },
 		"path":               func(r *release) { r.Tag = "v1.2.3/extra" },
 		"duplicate":          func(r *release) { r.Assets = append(r.Assets, r.Assets[1]) },
+		"duplicate ID":       func(r *release) { r.Assets[2].URL = r.Assets[1].URL },
 		"missing":            func(r *release) { r.Assets = r.Assets[1:] },
 		"size":               func(r *release) { r.Assets[0].Size = 1 << 30 },
 		"unpinned":           func(r *release) { r.Assets[4].Digest = "sha256:" + fixtureHash([]byte("another key")) },

@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	repo         = "nekoneko2872/net-merge-for-OpenWrt"
-	latestURL    = "https://api.github.com/repos/" + repo + "/releases/latest"
-	downloadBase = "https://github.com/" + repo + "/releases/download/"
-	keyName      = "net-merge-public.pem"
-	sumsName     = "SHA256SUMS"
+	repo        = "nekoneko2872/net-merge-for-OpenWrt"
+	releasesAPI = "https://api.github.com/repos/" + repo + "/releases/"
+	latestURL   = releasesAPI + "latest"
+	assetBase   = releasesAPI + "assets/"
+	keyName     = "net-merge-public.pem"
+	sumsName    = "SHA256SUMS"
 	// v0.1.3 establishes the LuCI update key through manual installation.
 	// Subsequent key rotations also require an independently trusted installer.
 	keyPin = "bf421770760679bc1c15db95d876cc8c20f9d69aea4c7bb4e17e21d60c852621"
@@ -35,6 +36,7 @@ type candidate struct {
 	Tag, Version string
 	Sizes        map[string]int64
 	Hashes       map[string]string
+	AssetIDs     map[string]uint64
 }
 
 func (c candidate) file(name string) string { return name + "-" + c.Version + ".apk" }
@@ -89,6 +91,7 @@ func compare(a, b string) (int, error) {
 type ghAsset struct {
 	Name, Digest string
 	Size         int64
+	URL          string `json:"url"`
 }
 type release struct {
 	Tag               string `json:"tag_name"`
@@ -96,9 +99,22 @@ type release struct {
 	Assets            []ghAsset
 }
 
+func assetURL(id uint64) string {
+	return assetBase + strconv.FormatUint(id, 10)
+}
+
+// Accept only canonical asset endpoints belonging to this repository.
+func assetID(url string) (uint64, error) {
+	id, err := strconv.ParseUint(strings.TrimPrefix(url, assetBase), 10, 64)
+	if err != nil || id == 0 || assetURL(id) != url {
+		return 0, errors.New("invalid GitHub release asset URL")
+	}
+	return id, nil
+}
+
 func parseRelease(b []byte) (candidate, error) {
 	var r release
-	c := candidate{Sizes: map[string]int64{}, Hashes: map[string]string{}}
+	c := candidate{Sizes: map[string]int64{}, Hashes: map[string]string{}, AssetIDs: map[string]uint64{}}
 	if err := json.Unmarshal(b, &r); err != nil || r.Draft == nil || *r.Draft || r.Prerelease == nil || *r.Prerelease || !strings.HasPrefix(r.Tag, "v") {
 		return c, errors.New("GitHub did not return a stable release")
 	}
@@ -143,6 +159,16 @@ func parseRelease(b []byte) (candidate, error) {
 			a.Size <= 0 || a.Size > limit {
 			return c, errors.New("invalid release asset metadata")
 		}
+		id, err := assetID(a.URL)
+		if err != nil {
+			return c, err
+		}
+		for _, other := range c.AssetIDs {
+			if id == other {
+				return c, errors.New("duplicate GitHub release asset ID")
+			}
+		}
+		c.AssetIDs[a.Name] = id
 		c.Sizes[a.Name] = a.Size
 		c.Hashes[a.Name] = h
 	}
@@ -163,12 +189,25 @@ func latest() (candidate, error) {
 	return parseRelease(b.Bytes())
 }
 
-// Never trust release-supplied URLs or data as command arguments. uclient-fetch
-// only receives the compiled API endpoint or locally constructed asset URLs.
+func fetchArgs(url string) ([]string, error) {
+	if url == latestURL {
+		return []string{"-q", "-T", "15", "-O", "-", latestURL}, nil
+	}
+	id, err := assetID(url)
+	if err != nil {
+		return nil, err
+	}
+	return []string{"-q", "-T", "20", "--header=Accept: application/octet-stream", "-O", "-", assetURL(id)}, nil
+}
+
 func fetch(url string, dst io.Writer, limit int64) error {
+	args, err := fetchArgs(url)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/uclient-fetch", "-q", "-T", "20", "-O", "-", url)
+	cmd := exec.CommandContext(ctx, "/bin/uclient-fetch", args...)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
 	out, err := cmd.StdoutPipe()
 	if err != nil {

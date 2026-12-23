@@ -25,7 +25,7 @@ type txnFixture struct {
 
 func newTxn(t *testing.T) *txnFixture {
 	t.Helper()
-	f := &txnFixture{c: candidate{Tag: "v1.2.1", Version: "1.2.1-r1", Sizes: map[string]int64{}, Hashes: map[string]string{}}, body: map[string][]byte{}, version: "1.2.0-r1"}
+	f := &txnFixture{c: candidate{Tag: "v1.2.1", Version: "1.2.1-r1", Sizes: map[string]int64{}, Hashes: map[string]string{}, AssetIDs: map[string]uint64{}}, body: map[string][]byte{}, version: "1.2.0-r1"}
 	f.body[keyName] = []byte("public key fixture")
 	var manifest string
 	for _, p := range packageNames {
@@ -37,6 +37,7 @@ func newTxn(t *testing.T) *txnFixture {
 	for file, b := range f.body {
 		f.c.Sizes[file] = int64(len(b))
 		f.c.Hashes[file] = fixtureHash(b)
+		f.c.AssetIDs[file] = uint64(len(f.c.AssetIDs) + 1)
 	}
 	f.txn = transaction{
 		tmp: t.TempDir(), overlay: "/overlay", keyHash: fixtureHash(f.body[keyName]),
@@ -52,7 +53,7 @@ func newTxn(t *testing.T) *txnFixture {
 		},
 		fetch: func(u, path string, n int64) error {
 			file := filepath.Base(path)
-			if u != downloadBase+"v1.2.1/"+file {
+			if u != assetURL(f.c.AssetIDs[file]) {
 				t.Fatalf("unexpected download URL %q", u)
 			}
 			st, err := os.Stat(filepath.Dir(path))

@@ -6,21 +6,42 @@
 
 配布している APK は OpenWrt SNAPSHOT の qualcommax/ipq807x（aarch64_cortex-a53）向けです。LuCI と firewall4 が必要です。
 
-**v0.1.2以前からの移行は、今回だけ手動で行います。** v0.1.3でLuCIの更新機能を追加し、継続して使用する署名鍵に切り替えました。初回導入でも同じ手順を使います。v0.1.3 以降をお使いの場合は LuCI の「ネットワーク → Net Merge → ソフトウェア更新 → 今すぐ確認」から更新できます。
+初回導入、v0.1.2 以前からの移行、または `github.com` への接続に失敗する場合は、次の SSH 手順を使ってください。v0.1.3 以降で通常のダウンロードが可能な場合は、LuCI の「ネットワーク → Net Merge → ソフトウェア更新」から更新できます。
 
-ルーターにSSHでログインし、rootで次のコマンドを実行してください。この段階では空き容量、配布物の署名、依存関係を確認します。
+ルーターに SSH でログインし、root で次のブロックをまとめて実行してください。空き容量、署名、依存関係を確認します。この時点ではインストールしません。
+
+公開済みの v0.1.5 は、導入スクリプト内でも `github.com` に接続します。下の関数はスクリプト、公開鍵、チェックサム、3 個の APK をすべて GitHub API から取得します。`api.github.com` とリダイレクト先の配布サーバーへの HTTPS 接続、`jsonfilter`、`wget` が必要です。
 
 ```sh
-f=$(mktemp) &&
-wget -O "$f" https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download/v0.1.5/install.sh &&
-echo "8ba369bee3f9e0c2ef5797e3cd0d3d802d25317619e4f043d4bf4df5ab00d1d1  $f" | sha256sum -c - &&
-sh "$f" --check
+nm_install() (
+    set -eu
+    work=$(mktemp -d /tmp/nm.XXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    api=https://api.github.com/repos/nekoneko2872/net-merge-for-OpenWrt/releases
+    wget -T 15 -O "$work/release.json" "$api/tags/v0.1.5"
+    [ "$(jsonfilter -i "$work/release.json" -e '@.tag_name')" = v0.1.5 ]
+
+    # v0.1.5 のスクリプト内の wget -O ファイル名 URL も API 経由にする
+    wget() {
+        [ "$1" = -O ] || return 1
+        url=$(jsonfilter -i "$work/release.json" -e "@.assets[@.name=\"$2\"].url")
+        case "${url##*/}" in ''|0*|*[!0-9]*) return 1 ;; esac
+        [ "$url" = "$api/assets/${url##*/}" ] || return 1
+        echo "$url"
+        command wget -T 20 --header='Accept: application/octet-stream' -O "$2" "$url"
+    }
+    cd "$work"
+    wget -O install.sh || exit 1
+    echo '8ba369bee3f9e0c2ef5797e3cd0d3d802d25317619e4f043d4bf4df5ab00d1d1  install.sh' | sha256sum -c - || exit 1
+    ( . ./install.sh )
+)
+nm_install --check
 ```
 
-「事前確認に合格しました」と表示されたら、同じSSHセッションで次を実行します。
+「事前確認に合格しました」と表示されたら、同じ SSH セッションで次を実行します。ファイルを再取得し、署名とハッシュをもう一度検証してから導入します。
 
 ```sh
-sh "$f"
+nm_install
 ```
 
 [v0.1.5の配布ファイル](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/tag/v0.1.5)から本体、LuCI画面、日本語訳の3個を導入します。必要な空き容量の目安はoverlayに5,325 KiB、`/tmp`に2,745 KiBです。既存の `/etc/config/net-merge` は設定ファイルとして扱われます。更新後にLuCIを再読み込みしてください。
@@ -29,6 +50,8 @@ sh "$f"
 `kmod-nf-conntrack-netlink` と `kmod-nft-connlimit` は任意です。未導入でも Net Merge 自体は利用できます。
 
 ## 管理画面から更新（0.1.3 以降）
+
+v0.1.3～v0.1.5 の LuCI 更新機能はファイルの取得に `github.com` を使用します。接続できない環境で v0.1.5 を導入する場合は、上記の SSH 手順を使ってください。
 
 LuCI の「ネットワーク → Net Merge → ソフトウェア更新」で、導入済みの版、GitHub の最新安定版、最終確認時刻を表示します。「今すぐ確認」はメタデータだけを取得します。新版が見つかったら、版を確認して「更新をインストール」を押します。**自動で行うのは確認だけ**です。ルーターを再起動する操作ではありませんが、更新中は経路や LuCI 接続が一時的に途切れることがあります。電源を切らず、完了後は画面を再読み込みしてください。
 
