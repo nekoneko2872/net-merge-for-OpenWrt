@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -73,7 +74,14 @@ func probeTCP(ctx context.Context, p Path, mark uint32, target string) bool {
 	return true
 }
 
-func (ps *probeSet) schedule(ctx context.Context, c Config, t Topology, probe probeFunc) {
+// Launch due work without blocking the controller. Return the next unstarted
+// deadline; outstanding jobs wake the controller through done instead. Rescan
+// after each result or topology change, so no timer can outlive a path.
+func (ps *probeSet) schedule(ctx context.Context, c Config, t Topology, probe probeFunc) time.Time {
+	return ps.scheduleAt(ctx, c, t, probe, time.Now())
+}
+
+func (ps *probeSet) scheduleAt(ctx context.Context, c Config, t Topology, probe probeFunc, now time.Time) time.Time {
 	if ps.done == nil {
 		ps.done = make(chan probeResult, 2*maxLinks)
 	}
@@ -81,7 +89,7 @@ func (ps *probeSet) schedule(ctx context.Context, c Config, t Topology, probe pr
 	for _, l := range t.Links {
 		current[l.ID] = l
 	}
-	now := time.Now()
+	var next time.Time
 	for id, l := range current {
 		for f, j := range ps.pending[id] {
 			// updateTopology preserves *Link only when key and BOTH paths match.
@@ -90,7 +98,13 @@ func (ps *probeSet) schedule(ctx context.Context, c Config, t Topology, probe pr
 				j.cancel()
 				ps.pending[id][f], j = nil, nil
 			}
-			if l == nil || j != nil || l.Paths[f].Index == 0 || now.Before(l.Health[f].Next) {
+			if l == nil || j != nil || l.Paths[f].Index == 0 {
+				continue
+			}
+			if due := l.Health[f].Next; now.Before(due) {
+				if next.IsZero() || due.Before(next) {
+					next = due
+				}
 				continue
 			}
 			target := c.Probe
@@ -116,6 +130,19 @@ func (ps *probeSet) schedule(ctx context.Context, c Config, t Topology, probe pr
 			})
 		}
 	}
+	return next
+}
+
+// Configuration normally validates these endpoints. A per-link override and
+// IPv6 each have only one approved destination; two ports on one IP are not
+// independent witnesses and must not accelerate withdrawal.
+func independentIPv4Targets(c Config, j *probeJob) bool {
+	if j.family != 0 || j.link.Probe != "" || !validTarget(c.Probe, false) || !validTarget(c.Alternate, false) {
+		return false
+	}
+	a, _ := netip.ParseAddrPort(c.Probe)
+	b, _ := netip.ParseAddrPort(c.Alternate)
+	return a.Addr() != b.Addr()
 }
 
 // Return true only when forwarding eligibility changed. RTT changes feed the
@@ -150,10 +177,17 @@ func (ps *probeSet) apply(r probeResult, c Config) bool {
 		if h.Missed >= c.Misses || r.end.Sub(h.Last) > time.Duration(c.Misses+1)*delay {
 			h.Live = false
 			h.RTT, h.Jitter, h.LastRawRTT = 0, 0, 0
-			delay = min(time.Minute, delay<<min(4, max(0, h.Missed-c.Misses)))
+			// Limit recovery latency without polling faster than an operator's
+			// chosen healthy interval. Default (5 s) saturates at 10 s.
+			delay = min(max(10*time.Second, delay), delay<<min(4, max(0, h.Missed-c.Misses)))
 		}
 	}
 	h.Next = r.start.Add(delay)
+	// One early, sequential cross-check per streak, never two misses for
+	// one attempt. A fast refusal still leaves a short quiet period.
+	if !r.ok && wasLive && h.Live && h.Missed == 1 && independentIPv4Targets(c, j) {
+		h.Next = r.end.Add(250 * time.Millisecond)
+	}
 	return h.Live != wasLive
 }
 

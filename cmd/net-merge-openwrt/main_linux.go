@@ -252,7 +252,6 @@ func (d *Controller) step(ctx context.Context) error {
 		d.refresh = time.Time{}
 		d.note("uplink disconnected; refreshing routes")
 	}
-	d.probes.schedule(ctx, d.c, t, probeTCP)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -503,7 +502,15 @@ func run() error {
 		}
 		// Keep an absolute deadline: a stream of probe completions must not
 		// postpone counters, reconciliation, status or the alive-set heartbeat.
-		timer.Reset(time.Until(next))
+		// Probe deadlines run independently of counter samples. During error
+		// backoff only step may re-establish ownership of routes/firewall.
+		wake := next
+		if delay == 2*time.Second && d.sched != nil {
+			if due := d.probes.schedule(ctx, d.c, d.topo, probeTCP); !due.IsZero() && due.Before(wake) {
+				wake = due
+			}
+		}
+		timer.Reset(time.Until(wake))
 		select {
 		case <-ctx.Done():
 			return nil
