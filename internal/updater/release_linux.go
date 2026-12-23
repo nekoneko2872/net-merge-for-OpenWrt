@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,8 @@ const (
 	repo        = "nekoneko2872/net-merge-for-OpenWrt"
 	releasesAPI = "https://api.github.com/repos/" + repo + "/releases/"
 	latestURL   = releasesAPI + "latest"
+	browserBase = "https://github.com/" + repo + "/releases/download/"
+	rateURL     = "https://api.github.com/rate_limit"
 	assetBase   = releasesAPI + "assets/"
 	keyName     = "net-merge-public.pem"
 	sumsName    = "SHA256SUMS"
@@ -237,13 +240,46 @@ func latest() (candidate, error) {
 
 func fetchArgs(url string) ([]string, error) {
 	if url == latestURL {
-		return []string{"-q", "-T", "15", "-O", "-", latestURL}, nil
+		return []string{"-T", "15", "-O", "-", latestURL}, nil
+	}
+	if url == rateURL {
+		return []string{"-T", "4", "-O", "-", rateURL}, nil
+	}
+	if parts, yes := strings.CutPrefix(url, browserBase); yes {
+		tag, file, ok := strings.Cut(parts, "/")
+		ver, v := strings.CutPrefix(tag, "v")
+		_, err := versionParts(ver + "-r0")
+		if !ok || !v || err != nil || len(file) == 0 || len(file) > 160 || file[0] == '.' || strings.Trim(file, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != "" {
+			return nil, errors.New("invalid canonical GitHub release download")
+		}
+		return []string{"-T", "5", "-O", "-", url}, nil
 	}
 	id, err := assetID(url)
 	if err != nil {
 		return nil, err
 	}
-	return []string{"-q", "-T", "20", "--header=Accept: application/octet-stream", "-O", "-", assetURL(id)}, nil
+	return []string{"-T", "20", "--header=Accept: application/octet-stream", "-O", "-", assetURL(id)}, nil
+}
+
+var errTransport = errors.New("GitHub transfer failed")
+
+type ghRate struct {
+	Resources struct {
+		Core struct {
+			Remaining *int
+			Reset     int64
+		}
+	}
+}
+
+func rateResetNote(data []byte, now time.Time) string {
+	var rate ghRate
+	if json.Unmarshal(data, &rate) != nil || rate.Resources.Core.Remaining == nil ||
+		*rate.Resources.Core.Remaining != 0 || rate.Resources.Core.Reset < now.Unix() ||
+		rate.Resources.Core.Reset > now.Add(2*time.Hour).Unix() {
+		return ""
+	}
+	return "GitHub API rate limit exhausted; retry after " + time.Unix(rate.Resources.Core.Reset, 0).UTC().Format(time.RFC3339)
 }
 
 func fetch(url string, dst io.Writer, limit int64) error {
@@ -251,7 +287,11 @@ func fetch(url string, dst io.Writer, limit int64) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	timeout := 90 * time.Second
+	if url == rateURL {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/uclient-fetch", args...)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
@@ -259,6 +299,8 @@ func fetch(url string, dst io.Writer, limit int64) error {
 	if err != nil {
 		return err
 	}
+	diag := &apkOutput{max: 8 << 10} // never expose signed CDN redirect strings
+	cmd.Stderr = diag
 	if err = cmd.Start(); err != nil {
 		return fmt.Errorf("start OpenWrt HTTPS client: %w", err)
 	}
@@ -274,7 +316,18 @@ func fetch(url string, dst io.Writer, limit int64) error {
 		return errors.New("download exceeds expected size")
 	}
 	if waitErr != nil {
-		return errors.New("GitHub download failed; check network, clock and TLS certificates")
+		s := diag.buf.String()
+		restricted := strings.Contains(s, "HTTP error 403") || strings.Contains(s, "HTTP error 429")
+		if restricted && (url == latestURL || strings.HasPrefix(url, assetBase)) {
+			var buf bytes.Buffer
+			if fetch(rateURL, &buf, 16<<10) == nil {
+				if msg := rateResetNote(buf.Bytes(), time.Now()); msg != "" {
+					return fmt.Errorf("%w: %s", errTransport, msg)
+				}
+			}
+			return fmt.Errorf("%w: HTTP 403/429; check permission and GitHub API rate limits before retrying", errTransport)
+		}
+		return fmt.Errorf("%w; check network, clock and TLS certificates", errTransport)
 	}
 	return nil
 }
@@ -286,8 +339,34 @@ func fetchFile(url, path string, limit int64) error {
 	}
 	e := fetch(url, f, limit)
 	ce := f.Close()
-	if e != nil {
-		return e
+	if e != nil || ce != nil {
+		// Only remove the exclusive staging file we just created.
+		_ = os.Remove(path)
+		if e != nil {
+			return e
+		}
+		return ce
 	}
-	return ce
+	return nil
+}
+
+// Prefer static release links. If github.com is unreachable, attempt its
+// transport only once per transaction and use authenticated-by-digest API
+// asset IDs for the remaining files. A bad digest never triggers fallback.
+func releaseDownloader(c candidate, get func(string, string, int64) error) func(string, string, int64) error {
+	useAPI := false
+	return func(api, path string, limit int64) error {
+		name := filepath.Base(path)
+		if c.AssetIDs[name] == 0 || api != assetURL(c.AssetIDs[name]) {
+			return errors.New("release asset ID mismatch")
+		}
+		if !useAPI {
+			err := get(browserBase+c.Tag+"/"+name, path, limit)
+			if !errors.Is(err, errTransport) {
+				return err
+			}
+			useAPI = true
+		}
+		return get(api, path, limit)
+	}
 }

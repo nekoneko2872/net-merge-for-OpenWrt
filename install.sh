@@ -4,10 +4,11 @@ set -eu
 LC_ALL=C
 export LC_ALL
 api='https://api.github.com/repos/nekoneko2872/net-merge-for-OpenWrt/releases'
+browser='https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download'
 pin='bf421770760679bc1c15db95d876cc8c20f9d69aea4c7bb4e17e21d60c852621'
 
 die() { printf 'Net Merge: %s\n' "$*" >&2; exit 1; }
-usage() { echo 'Usage: sh install.sh [--check] [--version vX.Y.Z]'; }
+usage() { echo 'Usage: sh install.sh [--check | --confirm] [--version vX.Y.Z]'; }
 valid_tag() {
 	case "$1" in ''|*[!v0-9.]*) return 1;; esac
 	printf '%s\n' "$1" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
@@ -101,11 +102,22 @@ space() {
 }
 # Bound writes even when the remote server sends more data than advertised.
 fetch() (
-	limit=$1; out=$2; shift 2
-	ulimit -f $(( (limit + 511) / 512 ))
-	wget -T 20 -O "$out" "$@" || die "取得失敗: $out (GitHub API・配布 CDN への HTTPS とルーターの時刻を確認してください)"
+	limit=$1; out=$2; wait=$3; shift 3
+	ulimit -f $(( (limit + 511) / 512 )) || return 1
+	wget -T "$wait" -O "$out" "$@" || return 2
 	[ "$(wc -c < "$out")" -le "$limit" ] || die "配布サイズの上限を超過: $out"
 )
+# Status commands are advisory: never skip verification or spin on a 403.
+api_error() {
+    if fetch 16384 rate.json 4 'https://api.github.com/rate_limit' 2>/dev/null; then
+        remaining=$(jsonfilter -i rate.json -e '@.resources.core.remaining' 2>/dev/null) || remaining=
+        reset=$(jsonfilter -i rate.json -e '@.resources.core.reset' 2>/dev/null) || reset=
+        case "$reset" in ''|*[!0-9]*) ;; *)
+            [ "$remaining" != 0 ] || die "GitHub API rate limit exhausted: retry after Unix time $reset.";;
+        esac
+    fi
+    die "Cannot download $1 from GitHub. Check the HTTP status, network, clock and TLS; do not bypass verification."
+}
 j() { jsonfilter -i release.json -e "$1"; }
 field() { j "@.assets[@.name=\"$1\"].$2"; }
 has() { grep -Fxq "$1" names; }
@@ -159,10 +171,11 @@ check_plan() {
 }
 
 install_net_merge() {
-	check_only=0; tag_opt=
+	check_only=0; confirm=0; tag_opt=
 	while [ "$#" -ne 0 ]; do
 		case "$1" in
-			--check) check_only=1;;
+			--check) [ "$confirm" = 0 ] || { usage >&2; exit 2; }; check_only=1;;
+            --confirm) [ "$check_only" = 0 ] || { usage >&2; exit 2; }; confirm=1;;
 			--version)
 				[ -z "$tag_opt" ] && [ "$#" -ge 2 ] && valid_tag "$2" || { usage >&2; exit 2; }
 				tag_opt=$2; shift;;
@@ -171,6 +184,7 @@ install_net_merge() {
 		esac
 		shift
 	done
+    [ "$confirm" = 0 ] || [ -t 0 ] || die '--confirm requires an interactive terminal.'
 	[ "$(id -u)" = 0 ] || die 'root で実行してください。'
 	for tool in apk jsonfilter wget sha256sum; do command -v "$tool" >/dev/null || die "$tool が必要です (apk 版の OpenWrt が対象)。"; done
 	case "$(apk --version)" in 'apk-tools 3.'*) ;; *) die 'apk-tools v3 が必要です。opkg/IPK には対応していません。';; esac
@@ -189,7 +203,7 @@ install_net_merge() {
 	trap 'exit 1' HUP INT TERM
 	cd "$tmp"
 	endpoint=$api/latest; [ -z "$tag_opt" ] || endpoint=$api/tags/$tag_opt
-	fetch 524288 release.json "$endpoint"
+	fetch 524288 release.json 20 "$endpoint" || api_error release.json
 	tag=$(j '@.tag_name') && valid_tag "$tag" && [ "$(j '@.draft')" = false ] && [ "$(j '@.prerelease')" = false ] || die '安定版のリリース情報を確認できません。'
 	[ -z "$tag_opt" ] || [ "$tag" = "$tag_opt" ] || die '指定タグと取得したタグが一致しません。'
 	j '@.assets[*].name' > names || die '配布ファイル一覧がありません。'
@@ -217,8 +231,17 @@ install_net_merge() {
 	for file in "$ui" "$ja" "$core"; do prepare_asset "$file" 16777216; done
 	needed=$(awk '{s+=$2} END {print 1024+int((s+1023)/1024)}' downloads)
 	space /tmp "$needed"
-	while read -r id size hash file; do
-		fetch "$size" "$file" --header='Accept: application/octet-stream' "$api/assets/$id"
+	use_api=0
+    while read -r id size hash file; do
+        if [ "$use_api" = 0 ]; then
+            # Try only one direct-host timeout per run. Never retry a digest failure.
+            if fetch "$size" "$file" 5 "$browser/$tag/$file"; then :
+            elif [ "$?" = 2 ]; then use_api=1
+            else die "Unexpected direct asset size: $file"; fi
+        fi
+        if [ "$use_api" = 1 ]; then
+            fetch "$size" "$file" 20 --header='Accept: application/octet-stream' "$api/assets/$id" || api_error "$file"
+        fi
 		[ "$(wc -c < "$file")" -eq "$size" ] && printf '%s  %s\n' "$hash" "$file" | sha256sum -c - || die "配布データが一致しません: $file"
 	done < downloads
 	sha256sum "$ui" "$ja" "$core" net-merge-public.pem > expected
@@ -249,6 +272,16 @@ install_net_merge() {
 	cat plan
 	check_plan
 	if [ "$check_only" = 1 ]; then echo '事前確認に合格しました。インストールは行っていません。'; return; fi
+    # Keep the verified files in this private, temporary workspace while the
+    # administrator reads the plan. No persistent cache or second download.
+    if [ "$confirm" = 1 ]; then
+        printf 'Apply this verified package plan now? [y/N] ' >&2
+        if ! IFS= read -r answer; then answer=; fi
+        case "$answer" in y|Y) ;; *) echo 'Cancelled; no packages changed.'; return;; esac
+        apk_local add --force-non-repository --simulate "$@" > reconfirm 2>&1 || die 'APK preflight changed. Check again.'
+        first=$(sha256sum plan); second=$(sha256sum reconfirm)
+        [ "${first%% *}" = "${second%% *}" ] || die 'APK plan changed during confirmation. Check again.'
+    fi
 	apk_local add --force-non-repository "$@" || die 'APK の適用に失敗しました。apk の出力を確認してください。'
 	while read -r pkg; do apk_local info -e "$pkg=$version" >/dev/null || die "導入後の $pkg を確認できません。"; done < packages
 	echo 'インストールしました。LuCI の「ネットワーク → Net Merge」を開いてください。'

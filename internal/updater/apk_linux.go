@@ -222,7 +222,7 @@ func install(c candidate) error {
 	if err != nil {
 		return err
 	}
-	t := transaction{"/tmp", store, keyPin, installedVersion, enoughSpace, fetchFile, runAPK}
+	t := transaction{"/tmp", store, keyPin, installedVersion, enoughSpace, releaseDownloader(c, fetchFile), runAPK}
 	return t.apply(c)
 }
 

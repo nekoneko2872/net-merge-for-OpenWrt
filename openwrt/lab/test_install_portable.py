@@ -28,7 +28,11 @@ from pathlib import Path
 d=Path(os.environ['FIXTURE'])
 cfg=json.loads((d/'state').read_text())
 args=sys.argv[1:]; tool=Path(sys.argv[0]).name
-if tool!='wget' or '/assets/' not in args[-1]:
+# Asset fetches run under a small ulimit -f; keep the per-request log very small.
+if tool=='wget':
+    with (d/'requests').open('a') as f:
+        f.write('A' if '/assets/' in args[-1] else 'D' if '/download/' in args[-1] else 'M')
+if tool!='wget' or ('/assets/' not in args[-1] and '/download/' not in args[-1]):
     with (d/'log').open('a') as f: print(json.dumps([tool]+args), file=f)
 if tool=='id':
     print('0')
@@ -49,7 +53,17 @@ elif tool=='jsonfilter':
         v=doc[e[2:]];print(json.dumps(v) if type(v) is bool else v)
 elif tool=='wget':
     url=args[-1]; out=args[args.index('-O')+1]
-    if '/assets/' in url:
+    if '/download/' in url:
+        assert url.startswith('https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download/'+cfg['tag']+'/')
+        if cfg.get('direct_blocked'):
+            Path(out).write_bytes(b'partial')
+            sys.exit(1)
+        name=url.split('/')[-1]
+        if cfg.get('bad_direct') and name=='net-merge-public.pem':
+            Path(out).write_bytes(b'x'*178);sys.exit(0)
+        entry=next(a for a in json.loads((d/'metadata').read_text())['assets'] if a['name']==name)
+        shutil.copy(d/'assets'/entry['url'].split('/')[-1],out)
+    elif '/assets/' in url:
         assert '--header=Accept: application/octet-stream' in args
         shutil.copy(d/'assets'/url.rsplit('/',1)[1],out)
     else:
@@ -129,11 +143,22 @@ class InstallerTests(unittest.TestCase):
                 'digest':'sha256:'+hashlib.sha256(b).hexdigest()})
             (self.d/'assets'/str(i)).write_bytes(b)
 
-    def run_script(self, *args, ok=False):
+    def run_script(self, *args, ok=False, answer="", tty=False):
         (self.d/'state').write_text(json.dumps(self.cfg))
         (self.d/'metadata').write_text(json.dumps(self.metadata))
-        res = subprocess.run(['sh', str(self.sh),*args], text=True, encoding='utf8', capture_output=True,
-                             env={**os.environ,'FIXTURE':str(self.d),'PATH':str(self.bin)+':'+os.environ['PATH']})
+        env={**os.environ,'FIXTURE':str(self.d),'PATH':str(self.bin)+':'+os.environ['PATH']}
+        call=['sh',str(self.sh),*args]
+        if tty:
+            import pty
+            master,slave=pty.openpty()
+            try:
+                os.write(master,answer.encode())
+                res=subprocess.run(call,text=True,encoding='utf8',capture_output=True,stdin=slave,env=env,timeout=30)
+            finally:
+                os.close(master)
+                os.close(slave)
+        else:
+            res=subprocess.run(call,text=True,encoding='utf8',capture_output=True,input=answer,env=env,timeout=30)
         if ok: self.assertEqual(res.returncode,0,res.stdout+res.stderr)
         else:
             self.assertNotEqual(res.returncode,0,res.stdout+res.stderr)
@@ -236,3 +261,31 @@ class InstallerTests(unittest.TestCase):
             res=subprocess.run(['sh',str(self.sh),str(m)],capture_output=True,text=True)
             self.assertEqual(res.returncode==0,ok,res.stderr)
             if ok: self.assertEqual(res.stdout.strip(),'/overlay')
+
+
+    def test_direct_transfers_without_asset_api(self):
+        self.run_script('--check',ok=True)
+        self.assertEqual((self.d/'requests').read_text(), 'MDDDDD')
+
+    def test_api_fallback_only_one_direct_failure(self):
+        self.cfg['direct_blocked']=True
+        self.run_script('--check',ok=True)
+        self.assertEqual((self.d/'requests').read_text(), 'MDAAAAA')
+
+    def test_digest_failure_does_not_retry(self):
+        self.cfg['bad_direct']=True
+        self.run_script('--check')
+        self.assertEqual((self.d/'requests').read_text(), 'MD')
+
+    def test_confirm_single_bundle(self):
+        self.run_script('--confirm',ok=True,answer='y\n',tty=True)
+        self.assertEqual((self.d/'requests').read_text(),'MDDDDD')
+        self.assertTrue((self.d/'committed').exists())
+
+    def test_confirm_requires_optin(self):
+        for answer in ('\n','no\n'):
+            self.run_script('--confirm',ok=True,answer=answer,tty=True)
+            self.assertFalse((self.d/'committed').exists())
+        self.run_script('--confirm',answer='y\n')
+        self.run_script('--confirm','--check')
+        self.run_script('--check','--confirm')

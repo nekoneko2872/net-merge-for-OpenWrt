@@ -2,8 +2,11 @@ package updater
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func stableRelease() release {
@@ -49,12 +52,12 @@ func TestReleaseAndApproval(t *testing.T) {
 
 func TestAPIRequests(t *testing.T) {
 	meta, err := fetchArgs(latestURL)
-	if err != nil || !slices.Equal(meta, []string{"-q", "-T", "15", "-O", "-", latestURL}) {
+	if err != nil || !slices.Equal(meta, []string{"-T", "15", "-O", "-", latestURL}) {
 		t.Fatal(meta, err)
 	}
 	url := "https://api.github.com/repos/nekoneko2872/net-merge-for-OpenWrt/releases/assets/929065460"
 	data, err := fetchArgs(url)
-	if err != nil || !slices.Equal(data, []string{"-q", "-T", "20", "--header=Accept: application/octet-stream", "-O", "-", url}) {
+	if err != nil || !slices.Equal(data, []string{"-T", "20", "--header=Accept: application/octet-stream", "-O", "-", url}) {
 		t.Fatal(data, err)
 	}
 	for _, bad := range []string{"", "1", "https://example.org/assets/1", assetBase + "0", assetBase + "01", assetBase + "1?x", assetBase + "1/../2", assetBase + "18446744073709551616"} {
@@ -108,5 +111,66 @@ func TestMonotonic(t *testing.T) {
 			continue
 		}
 		t.Fatal("accepted", a)
+	}
+}
+
+func TestReleaseTransport(t *testing.T) {
+	c, err := parsed(stableRelease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 5 direct downloads, or just one failed direct + 5 API downloads.
+	for _, blocked := range []bool{true, false} {
+		direct, api := 0, 0
+		get := releaseDownloader(c, func(url, p string, size int64) error {
+			a, e := fetchArgs(url)
+			if e != nil || a[len(a)-1] != url {
+				t.Fatal(url, a, e)
+			}
+			if strings.HasPrefix(url, browserBase) {
+				direct++
+				if url != browserBase+c.Tag+"/"+p || slices.Contains(a, "--header=Accept: application/octet-stream") {
+					t.Fatal(url, a)
+				}
+				if blocked {
+					return errTransport
+				}
+			} else {
+				api++
+			}
+			return nil
+		})
+		for name, id := range c.AssetIDs {
+			if e := get(assetURL(id), name, c.Sizes[name]); e != nil {
+				t.Fatal(e)
+			}
+		}
+		if blocked && (direct != 1 || api != 5) || !blocked && (direct != 5 || api != 0) {
+			t.Fatal(blocked, direct, api)
+		}
+	}
+	n := 0
+	fail := releaseDownloader(c, func(string, string, int64) error { n++; return errors.New("size mismatch") })
+	if fail(assetURL(c.AssetIDs[keyName]), keyName, 178) == nil || n != 1 {
+		t.Fatal(n)
+	}
+	if fail(assetURL(999), keyName, 178) == nil || n != 1 {
+		t.Fatal(n)
+	}
+	for _, s := range []string{browserBase + "v1.2.3/../x", browserBase + "v1.2.3/x?token=y", browserBase + "not-a-tag/x", browserBase + "v1.2.3/.x"} {
+		if _, err := fetchArgs(s); err == nil {
+			t.Fatal(s)
+		}
+	}
+}
+func TestRateResetNote(t *testing.T) {
+	now := time.Unix(1000000, 0)
+	if got := rateResetNote([]byte(`{"resources":{"core":{"remaining":0,"reset":1002000}}}`), now); !strings.Contains(got, "1970-01-12T14:20:00Z") {
+		t.Fatal(got)
+	}
+	for _, s := range []string{`{}`, `{"resources":{"core":{"reset":1002000}}}`, `{"resources":{"core":{"remaining":1,"reset":1002000}}}`} {
+		if got := rateResetNote([]byte(s), now); got != "" {
+			t.Fatal(got)
+		}
 	}
 }
