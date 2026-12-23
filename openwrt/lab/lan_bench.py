@@ -15,7 +15,7 @@ import time
 
 BLOCK = 8 << 20  # fixed response size of the project's lab/reference.py
 CHUNK = bytes(64 << 10)
-CLOCK = time.monotonic
+CLOCK = time.perf_counter  # monotonic, higher resolution on Windows Python before 3.13
 ERRORS = (OSError, http.HTTPException, ValueError)
 
 
@@ -124,6 +124,17 @@ def transfer(a, direction, gate):
                 start=start, end=CLOCK())
 
 
+def transfer_series(a, direction, gate):
+    """Each transfer creates a fresh TCP connection. Never extend the byte budget."""
+    streams = []
+    for _ in range(a.connections_per_worker):
+        stream = transfer(a, direction, gate)
+        streams.append(stream)
+        if stream['error']:
+            break
+    return streams
+
+
 def cpu_line(s):
     fields = next(v.split() for v in s.splitlines() if v.startswith('cpu '))
     vals = list(map(int, fields[1:9]))  # no guest ticks (already included in user)
@@ -166,14 +177,14 @@ def load(a):
     before = router(a)
     gate, stop = threading.Event(), threading.Event()
     with cf.ThreadPoolExecutor(max_workers=len(workers)) as pool:
-        fs = [pool.submit(transfer, a, d, gate) for d in workers]
+        fs = [pool.submit(transfer_series, a, d, gate) for d in workers]
         start = CLOCK()
         rows = []
         thread = threading.Thread(target=collect, args=(a, start, stop, rows))
         gate.set()
         thread.start()
         try:
-            streams = [f.result() for f in fs]
+            streams = [s for f in fs for s in f.result()]
             stop.set()
             after = router(a)
         finally:
@@ -198,7 +209,8 @@ def load(a):
     rates = {d: 8*sum(f['bytes'] for f in streams if f['direction'] == d)/elapsed/1e6
              for d in dirs}
     result = dict(mode="load", direction=a.direction, flows_per_direction=a.flows,
-                  blocks_per_flow=a.blocks, elapsed_s=elapsed, goodput_mbps=rates,
+                  blocks_per_flow=a.blocks, connections_per_worker=a.connections_per_worker,
+                  short_learning_window=elapsed < 8.0, elapsed_s=elapsed, goodput_mbps=rates,
                   complete=all(not f['error'] for f in streams), idle_http=latency(idle),
                   loaded_http=latency(window), probe_boundary=latency(rows[len(window):]),
                   interval_ms=a.interval_ms, probe_timeout_s=a.probe_timeout,
@@ -241,6 +253,8 @@ def main():
     p.add_argument('--direction', choices=['down','up','both'], default='down')
     p.add_argument('--flows', type=number(1,16), default=1)
     p.add_argument('--blocks', type=number(1,32), default=1, help='8 MiB per block per flow')
+    p.add_argument('--connections-per-worker', type=number(1,128), default=1,
+                   help='sequential NEW TCP connections per worker (single direction only)')
     p.add_argument('--interval-ms', type=number(100,5000), default=250)
     p.add_argument('--probe-timeout', type=number(1,10), default=2)
     p.add_argument('--io-timeout', type=number(1,120), default=15)
@@ -249,7 +263,9 @@ def main():
     p.add_argument('--router', type=alias, help='optional read-only SSH /proc/stat sampling for load')
     p.add_argument('--budget-mib', type=number(8,1024), default=64, help='maximum bulk payload per invocation')
     a = p.parse_args()
-    mib = 8*a.blocks*a.flows*(2 if a.direction == 'both' else 1)
+    if a.mode == 'load' and a.connections_per_worker != 1 and a.direction == 'both':
+        p.error('use one direction for repeated NEW connections (bidirectional overlap measures continuous streams)')
+    mib = 8*a.blocks*a.flows*a.connections_per_worker*(2 if a.direction == 'both' else 1)
     if a.mode == 'load' and mib > a.budget_mib:
         p.error(f'case needs {mib} MiB synthetic payload; budget is {a.budget_mib} MiB')
     stamp = dt.datetime.now(dt.timezone.utc).isoformat()

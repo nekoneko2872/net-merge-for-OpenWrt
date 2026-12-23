@@ -88,6 +88,16 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 self.assertIsNone(r['router_cpu'])
                 self.assertEqual(r['bidirectional_overlap'] is not None, direction=='both')
 
+    def test_repeated_new_flows(self):
+        r = self.run_cli('load', '--flows', '2', '--connections-per-worker', '3', '--idle-samples', '1')
+        self.assertEqual(len(r['streams']), 6)
+        self.assertEqual(sum(s['bytes'] for s in r['streams']), 6*bench.BLOCK)
+        self.assertEqual(r['short_learning_window'], r['elapsed_s'] < 8)
+        proc = sp.run(self.cmd+['load','--host','127.0.0.1','--label','cap','--flows','2',
+                               '--connections-per-worker','5'], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn('80 MiB', proc.stderr)
+
     def test_watch_cli(self):
         r = self.run_cli('watch', '--seconds', '1')
         self.assertGreaterEqual(r['http']['attempts'], 1)

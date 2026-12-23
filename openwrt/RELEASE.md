@@ -28,7 +28,7 @@ SDK の `.config` から `CONFIG_TARGET_ARCH_PACKAGES` と `CONFIG_ARCH` を読�
 全 SDK を同じソース版・パッケージリビジョンでビルドする。配布用の APK は従来と同じ配布鍵で署名されたものに限る。この手順は署名せず、秘密鍵も必要としない。二つの LuCI パッケージは、代表の SDK で生成した同じ `noarch` APK を全 CPU で共有する。
 
 ```sh
-V=0.1.6-r1                 # openwrt/Makefile の PKG_VERSION-rPKG_RELEASE
+V=0.1.7-r1                 # openwrt/Makefile の PKG_VERSION-rPKG_RELEASE
 APK=/path/to/sdk/staging_dir/host/bin/apk
 python3 openwrt/lab/assemble_release.py --version "$V" --apk "$APK" \
   --key /path/to/net-merge-public.pem --common /build/a53/packages \
