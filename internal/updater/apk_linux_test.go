@@ -15,17 +15,18 @@ import (
 func fixtureHash(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 
 type txnFixture struct {
-	txn                                            transaction
-	c                                              candidate
-	body                                           map[string][]byte
-	commandError, wrongMeta, extraPlan, spaceError bool
-	calls                                          []string
-	version                                        string
+	txn                                                       transaction
+	c                                                         candidate
+	body                                                      map[string][]byte
+	commandError, wrongMeta, wrongArch, extraPlan, spaceError bool
+	calls                                                     []string
+	downloads                                                 []string
+	version                                                   string
 }
 
 func newTxn(t *testing.T) *txnFixture {
 	t.Helper()
-	f := &txnFixture{c: candidate{Tag: "v1.2.1", Version: "1.2.1-r1", Sizes: map[string]int64{}, Hashes: map[string]string{}, AssetIDs: map[string]uint64{}}, body: map[string][]byte{}, version: "1.2.0-r1"}
+	f := &txnFixture{c: candidate{Tag: "v1.2.1", Version: "1.2.1-r1", Arch: "x86_64", Sizes: map[string]int64{}, Hashes: map[string]string{}, AssetIDs: map[string]uint64{}}, body: map[string][]byte{}, version: "1.2.0-r1"}
 	f.body[keyName] = []byte("public key fixture")
 	var manifest string
 	for _, p := range packageNames {
@@ -33,7 +34,7 @@ func newTxn(t *testing.T) *txnFixture {
 		f.body[file] = []byte(p)
 		manifest += fixtureHash(f.body[file]) + "  " + file + "\n"
 	}
-	f.body[sumsName] = []byte(manifest + fixtureHash(f.body[keyName]) + "  " + keyName + "\n")
+	f.body[f.c.manifest()] = []byte(manifest + fixtureHash(f.body[keyName]) + "  " + keyName + "\n")
 	for file, b := range f.body {
 		f.c.Sizes[file] = int64(len(b))
 		f.c.Hashes[file] = fixtureHash(b)
@@ -53,6 +54,7 @@ func newTxn(t *testing.T) *txnFixture {
 		},
 		fetch: func(u, path string, n int64) error {
 			file := filepath.Base(path)
+			f.downloads = append(f.downloads, file)
 			if u != assetURL(f.c.AssetIDs[file]) {
 				t.Fatalf("unexpected download URL %q", u)
 			}
@@ -80,17 +82,26 @@ func newTxn(t *testing.T) *txnFixture {
 					t.Fatal(args)
 				}
 			case "adbdump":
-				name := strings.TrimSuffix(filepath.Base(args[len(args)-1]), "-"+f.c.Version+".apk")
+				name := ""
+				for _, n := range packageNames {
+					if filepath.Base(args[len(args)-1]) == f.c.file(n) {
+						name = n
+					}
+				}
 				if f.wrongMeta {
 					name = "different-package"
 				}
 				if commit {
 					t.Fatal("adbdump writes packages")
 				}
-				return json.Marshal(map[string]any{"info": apkInfo{Name: name, Version: f.c.Version, Arch: wantArch(name), InstalledSize: 3 * apkMiB}})
+				arch := wantArch(name, f.c.Arch)
+				if f.wrongArch && name == "net-merge" {
+					arch = legacyArch
+				}
+				return json.Marshal(map[string]any{"info": apkInfo{Name: name, Version: f.c.Version, Arch: arch, InstalledSize: 3 * apkMiB}})
 			case "add":
 				if !commit {
-					if len(args) != 7 || args[3] != "--simulate" {
+					if len(args) != 8 || args[3] != "--simulate" || args[4] != "--force-non-repository" {
 						t.Fatal(args)
 					}
 					var lines []string
@@ -102,7 +113,7 @@ func newTxn(t *testing.T) *txnFixture {
 					}
 					return []byte(strings.Join(lines, "\n") + "\nOK\n"), nil
 				}
-				if len(args) != 6 || slices.Contains(args, "--simulate") {
+				if len(args) != 7 || args[3] != "--force-non-repository" || slices.Contains(args, "--simulate") {
 					t.Fatal(args)
 				}
 				f.calls = append(f.calls, "commit")
@@ -134,21 +145,22 @@ func TestAPKTransaction(t *testing.T) {
 
 func TestAPKTransactionRefusals(t *testing.T) {
 	for name, edit := range map[string]func(*txnFixture){
-		"downgrade":                func(f *txnFixture) { f.version = "1.3.0-r1" },
-		"mismatched tag":           func(f *txnFixture) { f.c.Tag = "v1.2.2" },
-		"asset replaced":           func(f *txnFixture) { f.body[f.c.file("net-merge")] = []byte("new-merge") },
-		"oversize asset":           func(f *txnFixture) { f.c.Sizes[sumsName] = 16<<10 + 1 },
-		"missing digest":           func(f *txnFixture) { delete(f.c.Hashes, sumsName) },
-		"rotated key":              func(f *txnFixture) { f.txn.keyHash = strings.Repeat("a", 64) },
-		"wrong signature":          func(f *txnFixture) { f.commandError = true },
-		"wrong signed name":        func(f *txnFixture) { f.wrongMeta = true },
-		"overlay full":             func(f *txnFixture) { f.spaceError = true },
-		"unexpected solver change": func(f *txnFixture) { f.extraPlan = true },
+		"downgrade":                 func(f *txnFixture) { f.version = "1.3.0-r1" },
+		"mismatched tag":            func(f *txnFixture) { f.c.Tag = "v1.2.2" },
+		"asset replaced":            func(f *txnFixture) { f.body[f.c.file("net-merge")] = []byte("new-merge") },
+		"oversize asset":            func(f *txnFixture) { f.c.Sizes[f.c.manifest()] = 16<<10 + 1 },
+		"missing digest":            func(f *txnFixture) { delete(f.c.Hashes, f.c.manifest()) },
+		"rotated key":               func(f *txnFixture) { f.txn.keyHash = strings.Repeat("a", 64) },
+		"wrong signature":           func(f *txnFixture) { f.commandError = true },
+		"wrong signed architecture": func(f *txnFixture) { f.wrongArch = true },
+		"wrong signed name":         func(f *txnFixture) { f.wrongMeta = true },
+		"overlay full":              func(f *txnFixture) { f.spaceError = true },
+		"unexpected solver change":  func(f *txnFixture) { f.extraPlan = true },
 		"release manifest does not cover files": func(f *txnFixture) {
 			b := []byte("broken manifest")
-			f.body[sumsName] = b
-			f.c.Hashes[sumsName] = fixtureHash(b)
-			f.c.Sizes[sumsName] = int64(len(b))
+			f.body[f.c.manifest()] = b
+			f.c.Hashes[f.c.manifest()] = fixtureHash(b)
+			f.c.Sizes[f.c.manifest()] = int64(len(b))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -163,30 +175,23 @@ func TestAPKTransactionRefusals(t *testing.T) {
 		})
 	}
 }
-func TestReleasePlatform(t *testing.T) {
-	for _, q := range []string{"", "'", "\""} {
-		if !platformOK([]byte(routerArch+"\n"), []byte("DISTRIB_TARGET="+q+routerTarget+q+"\n")) {
-			t.Fatal("rejects release")
-		}
-	}
-	if platformOK([]byte("x86_64"), []byte("DISTRIB_TARGET="+routerTarget)) || platformOK([]byte(routerArch), []byte("DISTRIB_TARGET='other'")) {
-		t.Fatal("accepted other target")
-	}
-}
 func TestInstalledReleaseSet(t *testing.T) {
 	var ps []apkInfo
 	for _, p := range packageNames {
-		ps = append(ps, apkInfo{Name: p, Version: "1.2.3-r1", Arch: wantArch(p), Status: []string{"installed"}})
+		ps = append(ps, apkInfo{Name: p, Version: "1.2.3-r1", Arch: wantArch(p, "x86_64"), Status: []string{"installed"}})
 	}
 	check := func(want bool) {
 		t.Helper()
 		b, _ := json.Marshal(ps)
-		_, err := localVersion(b)
+		_, err := localVersion(b, "x86_64")
 		if (err == nil) != want {
 			t.Fatal(ps, err)
 		}
 	}
 	check(true)
+	ps[2].Arch = legacyArch
+	check(false)
+	ps[2].Arch = "x86_64"
 	ps[1].Status = []string{"installed", "broken-files"}
 	check(false)
 	ps[1].Status = []string{"installed"}
@@ -199,4 +204,17 @@ func TestInstalledReleaseSet(t *testing.T) {
 	check(false)
 	ps = ps[:2]
 	check(false)
+}
+
+func TestRejectBadManifestBeforeAPKDownloads(t *testing.T) {
+	f := newTxn(t)
+	f.body[f.c.manifest()] = []byte("wrong manifest")
+	f.c.Hashes[f.c.manifest()] = fixtureHash(f.body[f.c.manifest()])
+	f.c.Sizes[f.c.manifest()] = int64(len(f.body[f.c.manifest()]))
+	if err := f.txn.apply(f.c); err == nil {
+		t.Fatal("bad manifest accepted")
+	}
+	if !slices.Equal(f.downloads, []string{keyName, f.c.manifest()}) || len(f.calls) != 0 {
+		t.Fatalf("wasted work downloading or reading APKs: %v %v", f.downloads, f.calls)
+	}
 }

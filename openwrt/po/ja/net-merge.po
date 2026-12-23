@@ -47,16 +47,10 @@ msgid "WAN %s conflicts with another enabled WAN (%s)."
 msgstr "WAN %s は、別の有効なWAN（%s）と回線が重複しています。"
 
 msgid "WAN diagnostics"
-msgstr "WAN別の疎通確認と選択理由"
+msgstr "WAN診断"
 
 msgid "RTT (IPv4 / IPv6)"
 msgstr "RTT（IPv4 / IPv6）"
-
-msgid "Router CPU"
-msgstr "ルーター全体のCPU"
-
-msgid "Net Merge RSS"
-msgstr "Net MergeのRSS"
 
 msgid "Device aliases of disconnected WANs cannot be checked until they reconnect."
 msgstr "未接続のWANが他のWANと同じデバイスを使うかは、再接続するまで判定できません。"
@@ -78,6 +72,24 @@ msgstr "一般設定"
 
 msgid "Advanced Settings"
 msgstr "詳細設定"
+
+msgid "Traffic volume units"
+msgstr "通信量の単位"
+
+msgid "Applies to received and sent totals. Speeds use bit/s."
+msgstr "受信量・送信量に適用します。速度は bit/s 系で自動表示します。"
+
+msgid "Prefer TB"
+msgstr "TB優先"
+
+msgid "Prefer GB"
+msgstr "GB優先"
+
+msgid "Prefer MB"
+msgstr "MB優先"
+
+msgid "Mixed (e.g. 1 TB 250 GB)"
+msgstr "複合（例：1 TB 250 GB）"
 
 msgid "Enable"
 msgstr "有効にする"
@@ -226,17 +238,11 @@ msgstr "通常ルーティング"
 msgid "Connection counters unavailable"
 msgstr "接続数を取得できません"
 
-msgid "Connection counters unavailable. Using bandwidth, load and RTT."
-msgstr "接続数を取得できないため、帯域・負荷・往復遅延で振り分けています。"
+msgid "UDP session limit: periodic checks only."
+msgstr "UDP接続数の上限：定期チェックのみ"
 
-msgid "Connection counters sampled from"
-msgstr "接続数の定期取得元"
-
-msgid "No connlimit. UDP budget checked periodically, bursts may exceed it."
-msgstr "connlimit が使えないため、UDP の上限は定期的に確認します。短時間に接続が集中すると上限を超えることがあります。"
-
-msgid "No connlimit or counters. UDP session budget disabled."
-msgstr "connlimit と接続数が使えないため、UDP セッション数の制限は無効です。"
+msgid "UDP session limit unavailable."
+msgstr "UDP接続数の上限：利用不可"
 
 msgid "Custom UDP timeout unavailable. Using kernel defaults."
 msgstr "UDP タイムアウトを変更できないため、カーネルの既定値を使っています。"
@@ -303,9 +309,6 @@ msgstr "要求を送信できませんでした。"
 
 msgid "Reset learned speed estimates for all WANs? Network settings will be kept."
 msgstr "全WANの速度の学習結果を消去しますか？ネットワーク設定は変わりません。"
-
-msgid "The planned IPv4 share is not measured traffic. IPv6 uses source prefixes."
-msgstr "IPv4の配分は予定値で、実測の通信量ではありません。IPv6は送信元プレフィックス別に振り分けます。"
 
 msgid "Disabled in settings"
 msgstr "設定で無効"

@@ -37,10 +37,39 @@ def payload(root):
     return size
 
 
-def inspect(directory, key, apk):
-    paths = sorted(directory.glob("*.apk"))
-    if len(paths) != 3:
-        raise ValueError("expected exactly three APK files in " + str(directory))
+# Single SDK output directory or a flat multi-arch release. Never guess an ABI.
+sys.path.insert(0, str(ROOT / "openwrt"))
+from build_target import TARGETS, verify_elf
+
+VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-r(?:0|[1-9][0-9]*)"
+LEGACY = "aarch64_cortex-a53"
+
+
+def select_paths(directory, arch):
+    paths = []
+    for name in PACKAGES:
+        patterns = [re.escape(name) + "-" + VERSION + r"\.apk"]
+        if name == "net-merge":
+            patterns.insert(0, re.escape(name) + "-" + VERSION + "_" + re.escape(arch) + r"\.apk")
+        for pattern in patterns:
+            matches = [p for p in directory.glob(name + "-*.apk") if re.fullmatch(pattern, p.name)]
+            if len(matches) > 1:
+                raise ValueError(f"multiple versions of {name} in {directory}")
+            if matches:
+                paths.extend(matches)
+                break
+        else:
+            raise ValueError(f"missing {name} for {arch} in {directory}")
+    return paths
+
+
+def inspect(directory, key, apk, arch=LEGACY):
+    return inspect_paths(select_paths(directory, arch), key, apk, arch)
+
+
+def inspect_paths(paths, key, apk, arch):
+    if arch not in TARGETS:
+        raise ValueError("unknown architecture " + arch)
     result = {}
     with TemporaryDirectory(prefix="net-merge-release-") as temp:
         keys = Path(temp) / "keys"
@@ -51,15 +80,21 @@ def inspect(directory, key, apk):
             subprocess.run(cmd + ["verify", str(path)], stdout=subprocess.DEVNULL, check=True)
             info = json.loads(subprocess.check_output(cmd + ["adbdump", "--format", "json", str(path)]))["info"]
             name, version = info["name"], info["version"]
-            if (not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-r(?:0|[1-9][0-9]*)", version)
-                    or name not in PACKAGES or name in result or path.name != f"{name}-{version}.apk"
-                    or info["arch"] != ("aarch64_cortex-a53" if name == "net-merge" else "noarch")):
+            names = {f"{name}-{version}.apk"}
+            if name == "net-merge":
+                names.add(f"{name}-{version}_{arch}.apk")
+            if (not re.fullmatch(VERSION, version) or name not in PACKAGES or name in result
+                    or path.name not in names or info["arch"] != (arch if name == "net-merge" else "noarch")):
                 raise ValueError("unexpected APK identity: " + str(path))
             dst = Path(temp) / name
             dst.mkdir()
             subprocess.run(cmd + ["extract", "--no-chown", "--destination", str(dst), str(path)], stdout=subprocess.DEVNULL, check=True)
+            if name == "net-merge":
+                verify_elf(dst / "usr/sbin/net-merge", arch)
             result[name] = {"bytes": payload(dst), "version": version, "archive_bytes": path.stat().st_size,
-                            "installed_size": int(info["installed-size"]), "sha256": sha(path), "name": path.name}
+                            "depends": info.get("depends", []), "installed_size": int(info["installed-size"]), "sha256": sha(path), "name": path.name}
+    if set(result) != set(PACKAGES):
+        raise ValueError("expected one verified APK per package")
     if len({r["version"] for r in result.values()}) != 1:
         raise ValueError("mixed package versions")
     return result
@@ -69,27 +104,20 @@ def delta(old, new):
     return sum(r["bytes"] for r in new.values()) - sum(r["bytes"] for r in old.values())
 
 
-def bootstrap(bundle, directory, key):
-    # The initial trust anchor must never be learned from newly downloaded contents.
+def manifest(bundle, key_hash):
+    return ("".join(f"{bundle[n]['sha256']}  {bundle[n]['name']}\n" for n in PACKAGES)
+            + f"{key_hash}  net-merge-public.pem\n").encode()
+
+
+def bootstrap(bundle, directory, key, arch=LEGACY):
     if sha(key) != PIN or sha(directory / "net-merge-public.pem") != PIN:
         raise ValueError("bootstrap requires the established distribution key")
-    sums = directory / "SHA256SUMS"
-    manifest = "".join(f"{bundle[n]['sha256']}  {bundle[n]['name']}\n" for n in PACKAGES)
-    if sums.read_bytes() != (manifest + f"{PIN}  net-merge-public.pem\n").encode():
-        raise ValueError("SHA256SUMS does not match the verified release")
-    ver = bundle["net-merge"]["version"]
-    tag = "v" + ver.split("-r")[0]
-    s = (ROOT / "install.sh").read_text(encoding="utf-8")
-    for before, after in [
-        ("tag=v0.1.5", "tag=" + tag), ("-0.1.5-r1.apk", "-" + ver + ".apk"),
-        ("check_free_space /tmp 2745", "check_free_space /tmp " + str(1040 + (sum(r["archive_bytes"] for r in bundle.values())+1023)//1024)),
-        ('check_free_space "$overlay" 5325', 'check_free_space "$overlay" ' + str(1024 + (sum(r["installed_size"] for r in bundle.values())+1023)//1024)),
-        ('157d263bbb363d8689ab1ee74d2745f1297ae7ac02e28f01d1433ea9ba126df3  SHA256SUMS', sha(sums) + '  SHA256SUMS'),
-    ]:
-        if before not in s:
-            raise ValueError("unexpected bootstrap template")
-        s = s.replace(before, after)
-    return s
+    suffix = "." + arch if bundle["net-merge"]["name"].endswith("_" + arch + ".apk") else ""
+    if not suffix and arch != LEGACY:
+        raise ValueError("missing architecture-qualified release asset")
+    if (directory / ("SHA256SUMS" + suffix)).read_bytes() != manifest(bundle, PIN):
+        raise ValueError("manifest does not match the verified release")
+    return (ROOT / "install.sh").read_text(encoding="utf-8")
 
 
 def main():
@@ -99,17 +127,19 @@ def main():
     p.add_argument("--apk", default="apk")
     p.add_argument("--baseline-key", type=Path, required=True)
     p.add_argument("--candidate-key", type=Path, required=True)
-    p.add_argument("--installer", type=Path, help="write new, release-specific install.sh after all checks; production key only")
+    p.add_argument("--arch", choices=sorted(TARGETS), default=LEGACY, help="candidate APK ABI")
+    p.add_argument("--baseline-arch", choices=sorted(TARGETS), help="default: same as candidate")
+    p.add_argument("--installer", type=Path, help="copy the universal installer after all checks; production key only")
     args = p.parse_args()
-    old = inspect(args.baseline.resolve(), args.baseline_key, args.apk)
-    new = inspect(args.candidate.resolve(), args.candidate_key, args.apk)
+    old = inspect(args.baseline.resolve(), args.baseline_key, args.apk, args.baseline_arch or args.arch)
+    new = inspect(args.candidate.resolve(), args.candidate_key, args.apk, args.arch)
     change = delta(old, new)
     print(json.dumps({"baseline": old, "candidate": new, "delta_bytes": change,
                       "pass": abs(change) <= BUDGET, "budget_bytes": BUDGET}, indent=2))
     if abs(change) > BUDGET:
         raise ValueError("expanded payload size outside +/-2,000,000 bytes")
     if args.installer:
-        content = bootstrap(new, args.candidate, args.candidate_key)
+        content = bootstrap(new, args.candidate, args.candidate_key, args.arch)
         with args.installer.open("x", encoding="utf-8", newline="\n") as f:
             f.write(content)
         print("Installer SHA-256: " + sha(args.installer), file=sys.stderr)

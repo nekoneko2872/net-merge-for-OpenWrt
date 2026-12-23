@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=net-merge
-PKG_VERSION:=0.1.5
+PKG_VERSION:=0.1.6
 PKG_RELEASE:=1
 PKG_LICENSE:=Apache-2.0 AND MIT
 PKG_LICENSE_FILES:=LICENSE licenses/net-merge-MIT

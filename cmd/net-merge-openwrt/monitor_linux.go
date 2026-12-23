@@ -162,21 +162,39 @@ func counters(t Topology) (bool, error) {
 	if e != nil {
 		return false, e
 	}
+	return sampleCounters(t, parseDeviceCounters(string(data)), time.Now()), nil
+}
+
+// The controller samples counters every tick. Avoid allocating a slice of
+// every line and all sixteen columns for each interface (most are unused).
+func parseDeviceCounters(data string) map[string][2]uint64 {
 	devs := map[string][2]uint64{}
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(data, "\n") {
 		dev, stats, ok := strings.Cut(line, ":")
 		if !ok {
 			continue
 		}
-		fields := strings.Fields(stats)
-		if len(fields) < 16 {
+		var rx, tx string
+		n := 0
+		for field := range strings.FieldsSeq(stats) {
+			if n == 0 {
+				rx = field
+			} else if n == 8 {
+				tx = field
+			}
+			n++
+			if n == 16 {
+				break
+			}
+		}
+		if n < 16 {
 			continue
 		}
-		rx, _ := strconv.ParseUint(fields[0], 10, 64)
-		tx, _ := strconv.ParseUint(fields[8], 10, 64)
-		devs[strings.TrimSpace(dev)] = [2]uint64{rx, tx}
+		r, _ := strconv.ParseUint(rx, 10, 64)
+		w, _ := strconv.ParseUint(tx, 10, 64)
+		devs[strings.TrimSpace(dev)] = [2]uint64{r, w}
 	}
-	return sampleCounters(t, devs, time.Now()), nil
+	return devs
 }
 
 // An uplink can unplug between the netifd dump and this sysfs sample.

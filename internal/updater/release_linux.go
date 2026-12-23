@@ -33,13 +33,27 @@ const (
 var packageNames = []string{"luci-app-net-merge", "luci-i18n-net-merge-ja", "net-merge"}
 
 type candidate struct {
-	Tag, Version string
-	Sizes        map[string]int64
-	Hashes       map[string]string
-	AssetIDs     map[string]uint64
+	Tag, Version, Arch string
+	Legacy             bool
+	Sizes              map[string]int64
+	Hashes             map[string]string
+	AssetIDs           map[string]uint64
 }
 
-func (c candidate) file(name string) string { return name + "-" + c.Version + ".apk" }
+func (c candidate) file(name string) string {
+	suffix := ""
+	if !c.Legacy && name == "net-merge" {
+		suffix = "_" + c.Arch
+	}
+	return name + "-" + c.Version + suffix + ".apk"
+}
+
+func (c candidate) manifest() string {
+	if c.Legacy {
+		return sumsName
+	}
+	return sumsName + "." + c.Arch
+}
 
 func (c candidate) ticket() string {
 	// json.Marshal sorts map keys. The approval covers these exact assets,
@@ -112,9 +126,9 @@ func assetID(url string) (uint64, error) {
 	return id, nil
 }
 
-func parseRelease(b []byte) (candidate, error) {
+func parseRelease(b []byte, pl platform) (candidate, error) {
 	var r release
-	c := candidate{Sizes: map[string]int64{}, Hashes: map[string]string{}, AssetIDs: map[string]uint64{}}
+	c := candidate{Arch: pl.arch, Sizes: map[string]int64{}, Hashes: map[string]string{}, AssetIDs: map[string]uint64{}}
 	if err := json.Unmarshal(b, &r); err != nil || r.Draft == nil || *r.Draft || r.Prerelease == nil || *r.Prerelease || !strings.HasPrefix(r.Tag, "v") {
 		return c, errors.New("GitHub did not return a stable release")
 	}
@@ -123,29 +137,57 @@ func parseRelease(b []byte) (candidate, error) {
 	if _, err := versionParts(ver + "-r0"); err != nil {
 		return c, errors.New("unsupported release tag")
 	}
-	// Derive the one package revision from the core asset. Reject ambiguous
-	// builds rather than guessing which package belongs to which target.
+	// An incomplete modern bundle is an error, not permission to switch to
+	// the legacy filenames. Only the original IPQ807x release used those.
+	suffix := "_" + pl.arch + ".apk"
+	hasModern := false
 	for _, a := range r.Assets {
-		v, ok := strings.CutPrefix(a.Name, "net-merge-"+ver+"-r")
+		if a.Name == c.manifest() || strings.HasPrefix(a.Name, "net-merge-"+ver+"-r") && strings.HasSuffix(a.Name, suffix) {
+			hasModern = true
+			break
+		}
+	}
+	if !hasModern && pl.legacy() {
+		c.Legacy = true
+		suffix = ".apk"
+	}
+	for _, a := range r.Assets {
+		rev, ok := strings.CutPrefix(a.Name, "net-merge-"+ver+"-r")
 		if !ok {
 			continue
 		}
-		v, ok = strings.CutSuffix(v, ".apk")
+		rev, ok = strings.CutSuffix(rev, suffix)
 		if !ok {
 			continue
 		}
-		if _, err := versionParts(ver + "-r" + v); err != nil {
+		v := ver + "-r" + rev
+		if _, err := versionParts(v); err != nil {
 			continue
 		}
 		if c.Version != "" {
 			return c, errors.New("ambiguous release package revision")
 		}
-		c.Version = ver + "-r" + v
+		c.Version = v
 	}
 	if c.Version == "" {
-		return c, errors.New("no supported APK bundle in this release")
+		return c, fmt.Errorf("release %s has no compatible APK bundle for %s", r.Tag, pl.arch)
 	}
-	want := map[string]int64{keyName: 16 << 10, sumsName: 16 << 10}
+	uiCount := 0
+	for _, a := range r.Assets {
+		v, ok := strings.CutPrefix(a.Name, "luci-app-net-merge-")
+		if !ok {
+			continue
+		}
+		v, ok = strings.CutSuffix(v, ".apk")
+		if _, err := versionParts(v); !ok || err != nil || !strings.HasPrefix(v, ver+"-r") {
+			continue
+		}
+		uiCount++
+		if uiCount != 1 || v != c.Version {
+			return c, errors.New("ambiguous or inconsistent release package revision")
+		}
+	}
+	want := map[string]int64{keyName: 16 << 10, c.manifest(): 16 << 10}
 	for _, p := range packageNames {
 		want[c.file(p)] = 16 << 20
 	}
@@ -182,11 +224,15 @@ func parseRelease(b []byte) (candidate, error) {
 }
 
 func latest() (candidate, error) {
+	pl, err := readPlatform()
+	if err != nil {
+		return candidate{}, err
+	}
 	var b bytes.Buffer
 	if err := fetch(latestURL, &b, 512<<10); err != nil {
 		return candidate{}, err
 	}
-	return parseRelease(b.Bytes())
+	return parseRelease(b.Bytes(), pl)
 }
 
 func fetchArgs(url string) ([]string, error) {

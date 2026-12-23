@@ -20,7 +20,7 @@ func parsed(r release) (candidate, error) {
 	if e != nil {
 		return candidate{}, e
 	}
-	return parseRelease(b)
+	return parseRelease(b, platform{legacyArch, legacyTarget})
 }
 
 func TestReleaseAndApproval(t *testing.T) {
@@ -67,16 +67,21 @@ func TestAPIRequests(t *testing.T) {
 }
 func TestInvalidRelease(t *testing.T) {
 	for n, edit := range map[string]func(*release){
-		"draft":              func(r *release) { v := true; r.Draft = &v },
-		"prerelease":         func(r *release) { v := true; r.Prerelease = &v },
-		"unknown":            func(r *release) { r.Draft = nil },
-		"path":               func(r *release) { r.Tag = "v1.2.3/extra" },
-		"duplicate":          func(r *release) { r.Assets = append(r.Assets, r.Assets[1]) },
-		"duplicate ID":       func(r *release) { r.Assets[2].URL = r.Assets[1].URL },
-		"missing":            func(r *release) { r.Assets = r.Assets[1:] },
-		"size":               func(r *release) { r.Assets[0].Size = 1 << 30 },
-		"unpinned":           func(r *release) { r.Assets[4].Digest = "sha256:" + fixtureHash([]byte("another key")) },
-		"no digest":          func(r *release) { r.Assets[2].Digest = "" },
+		"draft":        func(r *release) { v := true; r.Draft = &v },
+		"prerelease":   func(r *release) { v := true; r.Prerelease = &v },
+		"unknown":      func(r *release) { r.Draft = nil },
+		"path":         func(r *release) { r.Tag = "v1.2.3/extra" },
+		"duplicate":    func(r *release) { r.Assets = append(r.Assets, r.Assets[1]) },
+		"duplicate ID": func(r *release) { r.Assets[2].URL = r.Assets[1].URL },
+		"missing":      func(r *release) { r.Assets = r.Assets[1:] },
+		"size":         func(r *release) { r.Assets[0].Size = 1 << 30 },
+		"unpinned":     func(r *release) { r.Assets[4].Digest = "sha256:" + fixtureHash([]byte("another key")) },
+		"no digest":    func(r *release) { r.Assets[2].Digest = "" },
+		"multiple UI revisions": func(r *release) {
+			a := r.Assets[1]
+			a.Name = "luci-app-net-merge-0.10.0-r3.apk"
+			r.Assets = append(r.Assets, a)
+		},
 		"multiple revisions": func(r *release) { a := r.Assets[0]; a.Name = "net-merge-0.10.0-r1.apk"; r.Assets = append(r.Assets, a) },
 	} {
 		t.Run(n, func(t *testing.T) {

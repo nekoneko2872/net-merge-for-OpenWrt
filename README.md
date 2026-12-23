@@ -1,105 +1,109 @@
 # Net Merge for OpenWrt
 
-自宅の固定回線とスマホのテザリングなど、複数の WAN に通信を振り分ける LuCI アプリです。新しい接続ごとに回線を選びます。1 本の TCP 接続で両方の速度を足すことはできません。
+固定回線とテザリングなど、複数の WAN を一台の OpenWrt ルーターで使うための LuCI アプリです。同じ優先順位の回線に新しい接続を分散するほか、普段は固定回線だけを使い、切断時にモバイル回線へ切り替える構成も選べます。
+
+**複数の接続を別々の回線に載せる方式です。1 本の TCP 接続の速度を足し合わせるボンディングではありません。**
+
+[最新の安定版](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/latest) · [すべてのリリース](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases) · [ビルド・配布](openwrt/RELEASE.md)
+
+## できること／できないこと
+
+| 用途 | 対応範囲 |
+| --- | --- |
+| IPv4 の負荷分散 | 新規接続ごとに WAN を選択。帯域の余裕・遅延などに基づく自動配分と、固定ウェイトでの配分に対応。表示する配分率は新規接続の割当予定で、実測の通信量ではありません。 |
+| フェイルオーバー | 回線障害を検知すると、新しい接続を使用可能な回線に割り当てます。進行中の通話やダウンロードを、切断せず別の回線に移す機能はありません。 |
+| IPv6 | 送信元プレフィックスに対応する WAN へ転送。IPv4 と同じウェイト配分にはなりません。 |
+| ゲーム・帯域管理 | 指定端末の新規 IPv4 UDP 接続を低遅延の回線へ誘導し、WAN ごとの帯域上限も設定可能。ゲームの自動判定はしません。 |
+| 監視・更新 | LuCI で WAN 別の速度・通信量・疎通を確認。GitHub の安定版を約 12 時間ごとに確認し、管理者が選んだときだけインストールします。 |
+
+## 対応環境
+
+対象は **OpenWrt 25.12 以降の APK 方式**を使う標準的なルーターです。SNAPSHOT は、そのビルドに合う依存パッケージが揃う場合に限ります。機種名や「ARM64」という表記だけでは導入可否を判断できません。
+
+- 必須：LuCI、firewall4（nftables）、netifd、procd、永続的に書き込めるルートまたは overlay。ルーターから GitHub API と配布ファイルのリダイレクト先へ HTTPS で接続できること。
+- 配布 APK を使えるのは、**そのリリースに機器の APK アーキテクチャと一致する本体がある場合のみ**です。`cat /etc/apk/arch`（ファイルがなければ `apk --print-arch`）で確認できます。旧形式の配布物（例：[v0.1.5](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/tag/v0.1.5)）は `qualcommax/ipq807x`・`aarch64_cortex-a53` 専用です。
+- APK がない機種は、[対象 SDK でのビルド](openwrt/RELEASE.md)を参照してください。ビルド対象に入っていても全機種実機検証済みという意味ではありません。
+- 対象外：[24.10 以前](https://lists.openwrt.org/pipermail/openwrt-announce/2026-December/000091.html)の opkg／IPK 世代、ベンダー独自ファームウェア、initramfs のみで動作している環境。カーネルモジュールを別の OpenWrt ビルドから流用しないでください。
 
 ## インストール
 
-配布している APK は OpenWrt SNAPSHOT の qualcommax/ipq807x（aarch64_cortex-a53）向けです。LuCI と firewall4 が必要です。
+### 最新の安定版（通常はこちら）
 
-初回導入、v0.1.2 以前からの移行、または `github.com` への接続に失敗する場合は、次の SSH 手順を使ってください。v0.1.3 以降で通常のダウンロードが可能な場合は、LuCI の「ネットワーク → Net Merge → ソフトウェア更新」から更新できます。
-
-ルーターに SSH でログインし、root で次のブロックをまとめて実行してください。空き容量、署名、依存関係を確認します。この時点ではインストールしません。
-
-公開済みの v0.1.5 は、導入スクリプト内でも `github.com` に接続します。下の関数はスクリプト、公開鍵、チェックサム、3 個の APK をすべて GitHub API から取得します。`api.github.com` とリダイレクト先の配布サーバーへの HTTPS 接続、`jsonfilter`、`wget` が必要です。
+ルーターへ SSH でログインし、root で次を実行します。**引数で版を指定しなければ GitHub Releases の最新安定版**が対象です。取得 URL と SHA-256 は導入スクリプトを固定するためのもので、インストールする版は固定しません。まずダウンロード、空き容量、APK の署名・依存関係を検査します。`--check` ではインストールしません。
 
 ```sh
 nm_install() (
     set -eu
-    work=$(mktemp -d /tmp/nm.XXXXXX)
-    trap 'rm -rf "$work"' EXIT
-    api=https://api.github.com/repos/nekoneko2872/net-merge-for-OpenWrt/releases
-    wget -T 15 -O "$work/release.json" "$api/tags/v0.1.5"
-    [ "$(jsonfilter -i "$work/release.json" -e '@.tag_name')" = v0.1.5 ]
-
-    # v0.1.5 のスクリプト内の wget -O ファイル名 URL も API 経由にする
-    wget() {
-        [ "$1" = -O ] || return 1
-        url=$(jsonfilter -i "$work/release.json" -e "@.assets[@.name=\"$2\"].url")
-        case "${url##*/}" in ''|0*|*[!0-9]*) return 1 ;; esac
-        [ "$url" = "$api/assets/${url##*/}" ] || return 1
-        echo "$url"
-        command wget -T 20 --header='Accept: application/octet-stream' -O "$2" "$url"
-    }
-    cd "$work"
-    wget -O install.sh || exit 1
-    echo '8ba369bee3f9e0c2ef5797e3cd0d3d802d25317619e4f043d4bf4df5ab00d1d1  install.sh' | sha256sum -c - || exit 1
-    ( . ./install.sh )
+    f=$(mktemp) || exit 1
+    trap 'rm -f "$f"' EXIT
+    wget -T 20 --header='Accept: application/vnd.github.raw+json' -O "$f" \
+        'https://api.github.com/repos/nekoneko2872/net-merge-for-OpenWrt/git/blobs/11867be9e56e22572be14a015cc6a407fb0cffde' || exit 1
+    printf '%s  %s\n' '33bef62d4003a75b6e8dce00eea5b47084e273b47e49c51afcfdf511168ce52d' "$f" | sha256sum -c - || exit 1
+    sh "$f" "$@"
 )
 nm_install --check
 ```
 
-「事前確認に合格しました」と表示されたら、同じ SSH セッションで次を実行します。ファイルを再取得し、署名とハッシュをもう一度検証してから導入します。
+合格したら、同じ SSH セッションで次を実行します。本体・LuCI 画面・日本語訳の 3 パッケージが入ります。初期状態では回線分散はオフです。確認時と同じ版を必ず入れたい場合は、下の手順でタグを指定してください。
 
 ```sh
 nm_install
 ```
 
-[v0.1.5の配布ファイル](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/tag/v0.1.5)から本体、LuCI画面、日本語訳の3個を導入します。必要な空き容量の目安はoverlayに5,325 KiB、`/tmp`に2,745 KiBです。既存の `/etc/config/net-merge` は設定ファイルとして扱われます。更新後にLuCIを再読み込みしてください。
+`sha256sum` が不一致なら実行しないでください。ファイルを破棄し、このリポジトリの README からやり直してください。未公開のチェックアウトでは、上の URL はまだ存在せず 404 になります。その場合は、手元のチェックアウトの `install.sh` をルーターへコピーし、そのファイルを `sh ./install.sh --check`、合格後に `sh ./install.sh` の順で実行してください。取得できる APK は、いずれの方法でも**公開済みのものだけ**です。
 
-必要なパッケージが足りない場合は、導入前の確認で止まります。別の SNAPSHOT からカーネルモジュールを取り寄せることはありません。
-`kmod-nf-conntrack-netlink` と `kmod-nft-connlimit` は任意です。未導入でも Net Merge 自体は利用できます。
+### 過去のリリースを指定する
 
-## 管理画面から更新（0.1.3 以降）
+初回導入で版を固定するには、上で定義した関数に[リリース一覧](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases)のタグを渡します。例は v0.1.5 です。指定できるのは共通の配布署名鍵と必要な検証ファイルが揃う安定版（v0.1.3 以降）に限ります。対象機種・署名・依存関係の検査は省略しません。導入済みの新版を強制的にダウングレードする手順ではありません。
 
-v0.1.3～v0.1.5 の LuCI 更新機能はファイルの取得に `github.com` を使用します。接続できない環境で v0.1.5 を導入する場合は、上記の SSH 手順を使ってください。
-
-LuCI の「ネットワーク → Net Merge → ソフトウェア更新」で、導入済みの版、GitHub の最新安定版、最終確認時刻を表示します。「今すぐ確認」はメタデータだけを取得します。新版が見つかったら、版を確認して「更新をインストール」を押します。**自動で行うのは確認だけ**です。ルーターを再起動する操作ではありませんが、更新中は経路や LuCI 接続が一時的に途切れることがあります。電源を切らず、完了後は画面を再読み込みしてください。
-
-- 初回は起動後約 45 秒で確認し、以後 12 時間ごと、失敗時は 15 分後に再確認します。時計・WAN・HTTPS 用 CA が必要です。残り時間・状態は RAM に保存し、再起動後に取り直します。回線合成を無効にしても確認は続きます。自動確認を停止するには `/etc/init.d/net-merge-update disable && /etc/init.d/net-merge-update stop`、再開時は `enable` と `start` を実行してください。
-- 通常の LuCI root 管理者は利用できます。独自ロールには閲覧用の `luci-app-net-merge` に加え、手動確認・更新用の `luci-app-net-merge-update` 書込権限が必要です。公開 URL やシェルコマンドを入力する機能はありません。
-- 対象は上記の qualcommax/ipq807x 版で、3 個の APK が同じ版で正常に導入済みの場合だけです。固定した公開鍵・APK 署名・SHA-256・署名済みパッケージ名/版/アーキテクチャ・空き容量・依存関係を確認します。確認した候補が変わった時、同じ版・旧版、鍵が変わった時、別のパッケージ変更が必要な時は導入しません。設定の `/etc/config/net-merge` は従来の conffile のままです。
-- 停電やインストールエラー時はロールバックを保証しません。LuCI の結果、`logread`、`apk query --from installed --fields name,version,status net-merge luci-app-net-merge luci-i18n-net-merge-ja` を確認してください。不揃い・破損は信頼する同じリリースの 3 APK で手動修復し、自動的な再インストールは行いません。
-- v0.1.3以降の公開鍵ファイル `net-merge-public.pem` のSHA-256は `bf421770760679bc1c15db95d876cc8c20f9d69aea4c7bb4e17e21d60c852621` です。インストーラーと更新機能は同じ値を照合し、検証した鍵を一時ディレクトリでだけ使用します。
-
-**配布する方へ**　リポジトリ直下の `install.sh` は[配布用スクリプトの生成](openwrt/lab/PERFORMANCE-RELEASE.ja.md)に使うテンプレートです。導入には上記のリリースに添付されたスクリプトを使ってください。正式リリースは `vX.Y.Z` タグとし、3個のAPKを同じ対象向けに共通バージョン `X.Y.Z-rN` で公開します。v0.1.3から継続使用する鍵で署名してください。配布には `net-merge-public.pem`、その鍵と3個のAPKだけを記した `SHA256SUMS`（小文字のSHA-256、半角スペース2個、ファイル名）、GitHubが生成する各アセットのSHA-256が必要です。鍵の変更時は手動移行が必要です。版を更新するときは初回導入スクリプトのファイル名、鍵、必要容量と、上記コマンドのスクリプトのハッシュも確認してください。
+```sh
+nm_install --version v0.1.5 --check && nm_install --version v0.1.5
+```
 
 ## 最初の設定
 
-1. 先に OpenWrt で各 WAN が単独で通信できることを確かめます。IPv4 では LAN から各 WAN への転送とマスカレードも確認してください。
-2. LuCI の「ネットワーク → Net Merge」を開きます。初期設定はオフです。表示されなければページを再読み込みしてください。
-3. WAN を追加し、固定スロット番号に 1、2 のように別々の値を入れます。両方を同時に使うなら優先順位を同じにします。予備回線にする場合は、そちらの数字を大きくします。
+1. まず各 WAN が単独で通信できるよう、OpenWrt 側で設定します。IPv4 では LAN から各 WAN への転送とマスカレードも確認してください。
+2. LuCI の **ネットワーク → Net Merge** を開き、利用端末がいる LAN と、使用する WAN を選びます。LAN と WAN に同じデバイスは使えません。
+3. WAN ごとに別々の固定スロット番号を指定します（例：固定回線は 1、テザリングは 2）。**同時に使うなら同じ優先順位**、予備にするなら予備側の数字を大きくします。
 4. 有効にして「保存＆適用」を押します。再起動後も使う場合は自動起動もオンにしてください。
 
-自動モードでは、帯域、負荷、往復遅延と、取得できる場合は回線ごとの接続数を使います。接続数は netlink、`/proc/net/nf_conntrack`、`/proc/net/ip_conntrack` の順で取得を試みます。どれも使えない場合は接続数の欄に「—」が出ます。手動モードでは設定したウェイトに従います。
+**通信量の表示（開発版）**：詳細設定の「通信量の単位」で、WAN の受信量・送信量に **自動／TB 優先／GB 優先／MB 優先／複合**を選べます。複合は `1 TB 250 GB` のように表示します（1 GB = 1000 MB）。速度・推定帯域は別の値なので、この設定にかかわらず bit/s・Mbit/s・Gbit/s などを自動で使い分けます。
 
-connlimit がない環境では、UDP の接続数を定期的に確認します。短時間に接続が集中すると上限を超えることがあります。接続数も取れなければ UDP の上限は無効です。UDP タイムアウトを指定できない場合はカーネルの既定値を使います。いずれも稼働中の画面に表示します。
+## 更新とトラブルシューティング
 
-## 回線の表示と測定
+- **更新**：LuCI の「ソフトウェア更新」で「今すぐ確認」→ 版を確認 →「更新をインストール」。定期確認だけで勝手に更新することはありません。更新中は経路や管理画面が一時的に切れることがあるため、可能なら有線 LAN から操作してください。設定ファイルは `/etc/config/net-merge` です。作業前にバックアップしてください。
+- **旧版からの更新**：v0.1.3～v0.1.5 の管理画面は `github.com` に到達できない環境や、APK が「non-repository package」として拒否される環境で更新できない場合があります。新しいインストーラーが公開されたら、上の SSH 手順から更新できます。
+- **インストールが止まる**：`--check` の出力で、配布対象、空き容量、必須パッケージを確認してください。依存不足の場合はその機器と同じリリース・カーネルの公式フィードから不足分を入れます。署名や依存検査を無効にして進めないでください。
+- **従量制回線の測定**：手動の基準速度測定は WAN 1 本につき上下それぞれ最大 8 MiB を転送します。テザリングなどは測定対象から外せます。
+- **帯域・接続数の上限が効かない**：フローオフロードされる通信には帯域制限が効かない場合があります。`kmod-nft-connlimit` がないと UDP の接続数は定期確認になるため、短時間に接続が集中すると上限を超えます。接続数を取得できない構成ではこの上限は無効です。
+- **他の経路制御と併用する**：mwan3 / pbr を使う場合は、経路表 `27401–27416`、ルール優先度 `27400–27416`、mark `0x4e4d0001–0x4e4d0010` が重ならないか確認してください。
 
-- IPv4 の通常配分は**新規接続の割り当て確率**です。実測トラフィックや 1 接続の速度を表す数字ではありません。IPv6 は送信元プレフィックスで回線を選びます。
-- ゲームモードは対応する新規 IPv4 UDP 接続に適用されます。ゲーム端末の IPv4 アドレスを指定すると、その端末だけに絞れます。ゲームの自動検出ではありません。
-- 基準速度の手動計測は 1 回線につき上り・下りそれぞれ最大 8 MiB のデータを転送します。従量制の回線は測定対象から外せます。
-- 同じ回線で IP が変わっても帯域推定を参考値として引き継ぐ場合は、その WAN に固定の回線識別名を設定します。事業者や SIM を替えた場合は識別名も変えてください。
+```sh
+ubus call net-merge status      # 回線・デーモンの状態
+logread -e net-merge            # 関連ログ
+```
 
-## 停止と確認
+一時停止は `/etc/init.d/net-merge stop`。更新の定期確認は別サービスで、分散を止めても続きます。
 
-状態は `ubus call net-merge status` で確認できます。切り分けのために一度止めるには `/etc/init.d/net-merge stop` を実行してください。
+## 開発・テスト
 
-mwan3 や pbr と併用する場合は、経路表 27401〜27416、ルール優先度 27400〜27416、mark 0x4e4d0001〜0x4e4d0010 の重複に注意してください。フローオフロードが有効だと、帯域制限が一部の通信に効かないことがあります。
-
-## 性能計測・配布
-
-[LAN側からの性能計測](openwrt/lab/PERFORMANCE.ja.md)と、[高速化版の配布・LuCI更新の確認手順](openwrt/lab/PERFORMANCE-RELEASE.ja.md)を参照してください。
-
-## ビルド
-
-Linux、Go 1.27、LuCI の po2lmo、対象の OpenWrt SDK を使います。SDK 側で `make defconfig` を済ませ、APK の署名鍵を用意してから実行します。
+Linux、Go 1.27、LuCI の `po2lmo`、対象機種に合う OpenWrt SDK を用意します。SDK は `make defconfig` まで済ませてください。
 
 ```sh
 go test ./...
-SDK=/path/to/sdk PO2LMO=/path/to/po2lmo GOARCH=arm64 sh openwrt/build.sh
+node --test openwrt/lab/*.test.cjs
+python3 -m unittest discover -s openwrt/lab -p 'test_*.py'
+SDK=/path/to/prepared-sdk PO2LMO=/path/to/po2lmo sh openwrt/build.sh
 ```
 
-出力先は SDK の `bin/packages/` 以下です。同梱のインストーラーは公開版専用で、署名公開鍵のハッシュを固定しています。
+APK の出力先は SDK の `bin/packages/` 以下です。[配布物の生成](openwrt/RELEASE.md)／[リリースノートの書き方](docs/releases.ja.md)／[LAN 側からの性能計測](openwrt/lab/PERFORMANCE.ja.md)を参照してください。
 
-[net-merge 0.3.7](https://github.com/net-merge/net-merge/tree/2b333a3) の回線選択処理をベースにしています。元のコードには [MIT ライセンス](licenses/net-merge-MIT)、本リポジトリでの追加分には [Apache License 2.0](LICENSE) が適用されます。
+### TODO
+
+- [ ] 対象アーキテクチャ別に署名付き APK を継続配布し、リリースごとに機種・OpenWrt 版・導入／更新結果を記録する。
+- [ ] 実回線 2 本で、単一接続と並列接続の速度、負荷時の遅延、切断から新規接続が復帰するまでの時間を比較する。
+- [ ] ソフトウェア／ハードウェアオフロードの有無を分けて帯域上限を実測し、機種ごとの制約を記録する。
+
+## ライセンス
+
+[net-merge 0.3.7](https://github.com/net-merge/net-merge/tree/2b333a3) 由来の回線選択処理は [MIT](licenses/net-merge-MIT)、本リポジトリでの追加分は [Apache License 2.0](LICENSE) です。

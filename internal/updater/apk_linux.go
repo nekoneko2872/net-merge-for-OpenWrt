@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	routerArch   = "aarch64_cortex-a53"
-	routerTarget = "qualcommax/ipq807x"
+	legacyArch   = "aarch64_cortex-a53"
+	legacyTarget = "qualcommax/ipq807x"
 	apkMiB       = 1 << 20
 )
 
@@ -32,9 +32,9 @@ type apkInfo struct {
 	InstalledSize int64 `json:"installed-size"`
 }
 
-func wantArch(name string) string {
+func wantArch(name, arch string) string {
 	if name == "net-merge" {
-		return routerArch
+		return arch
 	}
 	return "noarch"
 }
@@ -97,20 +97,7 @@ func readAPKSmall(path string, max int64) ([]byte, error) {
 	return b, err
 }
 
-func platformOK(arch, release []byte) bool {
-	if strings.TrimSpace(string(arch)) != routerArch {
-		return false
-	}
-	for l := range strings.SplitSeq(string(release), "\n") {
-		k, v, ok := strings.Cut(l, "=")
-		if ok && k == "DISTRIB_TARGET" {
-			return v == routerTarget || v == "'"+routerTarget+"'" || v == "\""+routerTarget+"\""
-		}
-	}
-	return false
-}
-
-func localVersion(b []byte) (string, error) {
+func localVersion(b []byte, arch string) (string, error) {
 	var records []apkInfo
 	bad := errors.New("all three release APKs must be installed at the same supported version and architecture, with no broken files or scripts")
 	if json.Unmarshal(b, &records) != nil || len(records) != len(packageNames) {
@@ -122,7 +109,7 @@ func localVersion(b []byte) (string, error) {
 	}
 	seen := map[string]bool{}
 	for _, p := range records {
-		if !slices.Contains(packageNames, p.Name) || seen[p.Name] || p.Version != ref || p.Arch != wantArch(p.Name) || !slices.Equal(p.Status, []string{"installed"}) {
+		if !slices.Contains(packageNames, p.Name) || seen[p.Name] || p.Version != ref || p.Arch != wantArch(p.Name, arch) || !slices.Equal(p.Status, []string{"installed"}) {
 			return "", bad
 		}
 		seen[p.Name] = true
@@ -131,16 +118,15 @@ func localVersion(b []byte) (string, error) {
 }
 
 func installedVersion() (string, error) {
-	arch, e1 := readAPKSmall("/etc/apk/arch", 256)
-	rel, e2 := readAPKSmall("/etc/openwrt_release", 16<<10)
-	if e1 != nil || e2 != nil || !platformOK(arch, rel) {
-		return "", errors.New("unsupported target: requires OpenWrt qualcommax/ipq807x (aarch64_cortex-a53) with apk")
+	pl, err := readPlatform()
+	if err != nil {
+		return "", err
 	}
 	b, err := runAPK(false, append([]string{"query", "--from", "installed", "--match", "name", "--fields", "name,version,arch,status", "--format", "json"}, packageNames...)...)
 	if err != nil {
 		return "", err
 	}
-	return localVersion(b)
+	return localVersion(b, pl.arch)
 }
 
 func enoughSpace(path string, bytes int64) error {
@@ -195,12 +181,14 @@ func checkPlan(b []byte, old, new string) error {
 	for _, p := range packageNames {
 		left["Upgrading "+p+" ("+old+" -> "+new+")"] = true
 	}
+	step := 0
 	for line := range strings.SplitSeq(string(b), "\n") {
 		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "(") {
+		if line == "" || line == "OK" || strings.HasPrefix(line, "OK:") {
 			continue
 		}
-		_, desc, ok := strings.Cut(line, ") ")
+		step++
+		desc, ok := strings.CutPrefix(line, fmt.Sprintf("(%d/%d) ", step, len(packageNames)))
 		if !ok || !left[desc] {
 			return errors.New("apk simulation proposes changes other than the three expected upgrades")
 		}
@@ -223,11 +211,18 @@ type transaction struct {
 }
 
 func install(c candidate) error {
-	overlay := "/"
-	if st, err := os.Stat("/overlay/upper"); err == nil && st.IsDir() {
-		overlay = "/overlay"
+	pl, err := readPlatform()
+	if err != nil {
+		return err
 	}
-	t := transaction{"/tmp", overlay, keyPin, installedVersion, enoughSpace, fetchFile, runAPK}
+	if c.Arch != pl.arch || c.Legacy && !pl.legacy() {
+		return errors.New("release does not match the installed OpenWrt platform")
+	}
+	store, err := persistentStore()
+	if err != nil {
+		return err
+	}
+	t := transaction{"/tmp", store, keyPin, installedVersion, enoughSpace, fetchFile, runAPK}
 	return t.apply(c)
 }
 
@@ -241,14 +236,16 @@ func (t transaction) apply(c candidate) error {
 	if err != nil || cmp <= 0 || !ok || c.Tag != "v"+base {
 		return errors.New("target must be a strictly newer stable release")
 	}
-	files := []string{keyName, sumsName}
+	manifest := c.manifest()
+	files := []string{keyName, manifest}
 	for _, name := range packageNames {
 		files = append(files, c.file(name))
 	}
 	size := int64(0)
+	want := make(map[string]string, len(files)-1)
 	for _, f := range files {
 		limit := int64(32 * apkMiB)
-		if f == keyName || f == sumsName {
+		if f == keyName || f == manifest {
 			limit = 16 << 10
 		}
 		n := c.Sizes[f]
@@ -257,6 +254,9 @@ func (t transaction) apply(c candidate) error {
 			return fmt.Errorf("missing or unsafe release asset: %s", f)
 		}
 		size += n
+		if f != manifest {
+			want[f] = h
+		}
 	}
 	if err = t.space(t.tmp, size+apkMiB); err != nil {
 		return err
@@ -270,7 +270,6 @@ func (t transaction) apply(c candidate) error {
 	if err = os.Mkdir(keys, 0700); err != nil {
 		return err
 	}
-	want := map[string]string{}
 	for _, f := range files {
 		p := filepath.Join(dir, f)
 		if f == keyName {
@@ -289,16 +288,18 @@ func (t transaction) apply(c candidate) error {
 		if f == keyName && h != t.keyHash {
 			return errors.New("publisher signing key changed; manual verification required")
 		}
-		if f != sumsName {
-			want[f] = h
+		// The key and matching manifest are small. Refuse an inconsistent
+		// release before fetching any large APKs. Each APK is still verified
+		// against this digest and the publisher signature before installation.
+		if f == manifest {
+			b, err := readAPKSmall(p, 16<<10)
+			if err != nil {
+				return err
+			}
+			if err = checkManifest(b, want); err != nil {
+				return err
+			}
 		}
-	}
-	b, err := readAPKSmall(filepath.Join(dir, sumsName), 16<<10)
-	if err != nil {
-		return err
-	}
-	if err = checkManifest(b, want); err != nil {
-		return err
 	}
 	cmd := func(commit bool, args ...string) ([]byte, error) {
 		return t.apk(commit, append([]string{"--keys-dir", keys}, args...)...)
@@ -317,7 +318,7 @@ func (t transaction) apply(c candidate) error {
 			return err
 		}
 		var m struct{ Info apkInfo }
-		if json.Unmarshal(b, &m) != nil || m.Info.Name != p || m.Info.Version != c.Version || m.Info.Arch != wantArch(p) || m.Info.InstalledSize <= 0 || m.Info.InstalledSize > 128*apkMiB {
+		if json.Unmarshal(b, &m) != nil || m.Info.Name != p || m.Info.Version != c.Version || m.Info.Arch != wantArch(p, c.Arch) || m.Info.InstalledSize <= 0 || m.Info.InstalledSize > 128*apkMiB {
 			return fmt.Errorf("unexpected signed metadata for %s", p)
 		}
 		bytesNeeded += m.Info.InstalledSize
@@ -325,7 +326,7 @@ func (t transaction) apply(c candidate) error {
 	if err = t.space(t.overlay, bytesNeeded); err != nil {
 		return err
 	}
-	sim, err := cmd(false, append([]string{"add", "--simulate"}, paths...)...)
+	sim, err := cmd(false, append([]string{"add", "--simulate", "--force-non-repository"}, paths...)...)
 	if err != nil {
 		return err
 	}
@@ -335,7 +336,7 @@ func (t transaction) apply(c candidate) error {
 	if v, e := t.current(); e != nil || v != old {
 		return errors.New("installed packages changed during preflight; check again")
 	}
-	if _, err = cmd(true, append([]string{"add"}, paths...)...); err != nil {
+	if _, err = cmd(true, append([]string{"add", "--force-non-repository"}, paths...)...); err != nil {
 		return fmt.Errorf("installation failed; inspect apk status before retrying: %w", err)
 	}
 	if v, e := t.current(); e != nil || v != c.Version {

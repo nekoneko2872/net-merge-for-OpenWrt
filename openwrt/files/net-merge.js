@@ -15,8 +15,30 @@ const updateCheck = rpc.declare({ object: 'net-merge', method: 'update_check', r
 const updateInstall = rpc.declare({ object: 'net-merge', method: 'update_install', params: ['ticket'], reject: true });
 const canCall = rpc.declare({ object: 'session', method: 'access', params: ['scope', 'object', 'function'], expect: { access: false } });
 const readUpdate = () => updateStatus().catch(() => null);
-const rate = v => (v / 125000).toFixed(2) + ' Mbit/s';
-const size = v => (v / 1048576).toFixed(2) + ' MiB';
+const byteUnits = ['B', 'kB', 'MB', 'GB', 'TB'];
+const bitRateUnits = ['bit/s', 'kbit/s', 'Mbit/s', 'Gbit/s', 'Tbit/s'];
+function decimalUnit(value, units) {
+	let i = 0;
+	while (i < units.length - 1 && Math.round(value * 100) >= 100000) { value /= 1000; i++; }
+	return Number(value.toFixed(2)) + ' ' + units[i];
+}
+const rate = bytesPerSecond => Number.isFinite(bytesPerSecond) && bytesPerSecond >= 0 ?
+	decimalUnit(bytesPerSecond * 8, bitRateUnits) : '—';
+function size(bytes, mode) {
+	if (!Number.isFinite(bytes) || bytes < 0) return '—';
+	if (mode === 'mixed') {
+		const parts = [];
+		for (let i = byteUnits.length - 1; i >= 0 && parts.length < 2; i--) {
+			const unit = 1000 ** i, n = Math.floor(bytes / unit);
+			if (n) { parts.push(n + ' ' + byteUnits[i]); bytes %= unit; }
+		}
+		return parts.join(' ') || '0 B';
+	}
+	const i = byteUnits.indexOf(mode);
+	if (i >= 2 && (bytes === 0 || bytes >= 0.01 * 1000 ** i))
+		return Number((bytes / 1000 ** i).toFixed(2)) + ' ' + byteUnits[i];
+	return decimalUnit(bytes, byteUnits);
+}
 const names = value => Array.isArray(value) ? value : String(value || '').trim().split(/\s+/).filter(Boolean);
 // Keep router-wide firewall settings read-only. Missing permissions, an empty
 // defaults section, or unknown values are "unknown", never evidence of no offload.
@@ -68,20 +90,14 @@ function diagnosticText(l) {
 	return out.join('\n');
 }
 function capabilityNotes(d) {
-	if (!d.running || d.error) return d.error || '';
+	if (!d.running || d.error) return '';
 	const notes = [];
-	if (!d.counts) {
-		notes.push(d.manual ? _('Connection counters unavailable') :
-			_('Connection counters unavailable. Using bandwidth, load and RTT.'));
-	} else if (d.count_source && d.count_source !== 'netlink') {
-		notes.push(_('Connection counters sampled from') + ' ' + d.count_source);
-	}
+	if (!d.counts) notes.push(_('Connection counters unavailable'));
 	if (d.connlimit === false) {
-		notes.push(d.counts ? _('No connlimit. UDP budget checked periodically, bursts may exceed it.') :
-			_('No connlimit or counters. UDP session budget disabled.'));
+		notes.push(d.counts ? _('UDP session limit: periodic checks only.') : _('UDP session limit unavailable.'));
 	}
 	if (d.kernel_timeout) notes.push(_('Custom UDP timeout unavailable. Using kernel defaults.'));
-	return notes.join(' / ');
+	return notes.join('\n');
 }
 function set(node, value) {
 	if (node.textContent !== String(value))
@@ -105,14 +121,21 @@ function graph() {
 	});
 	const history = [];
 	const peak = E('small');
+	let lastPair, same = 0;
 	return {
 		node: E('div', {}, [svg, peak]),
 		update(pair) {
+			// A full, flat window is unchanged by another identical sample.
+			// Once traffic resumes, the retained window is still exactly right.
+			if (lastPair && pair[0] === lastPair[0] && pair[1] === lastPair[1]) {
+				if (same === 60) return;
+				same++;
+			} else { lastPair = pair; same = 1; }
 			history.push(pair);
 			if (history.length > 60) history.shift();
-			const top = Math.max(1, ...history.map(p => Math.max(...p)));
+			const top = Math.max(...history.map(p => Math.max(...p)));
 			lines.forEach((line, d) => line.setAttribute('points', history.map((p, i) =>
-				((60 - history.length + i) * 10 + 5) + ',' + (98 - 96 * p[d] / top).toFixed(1)).join(' ')));
+				((60 - history.length + i) * 10 + 5) + ',' + (98 - 96 * p[d] / (top || 1)).toFixed(1)).join(' ')));
 			set(peak, _('Blue: download. Orange: upload. Peak') + ' ' + rate(top));
 		}
 	};
@@ -295,6 +318,13 @@ return view.extend({
 			['udp_max', _('UDP session budget'), 2048, 'range(16,65535)'],
 			['udp_timeout', _('UDP timeout (s)'), 60, 'range(10,600)']
 		]) field('advanced', form.Value, key, title, def, type);
+		const unit = field('advanced', form.ListValue, 'traffic_unit', _('Traffic volume units'), 'auto', null,
+			_('Applies to received and sent totals. Speeds use bit/s.'));
+		unit.value('auto', _('Automatic'));
+		unit.value('TB', _('Prefer TB'));
+		unit.value('GB', _('Prefer GB'));
+		unit.value('MB', _('Prefer MB'));
+		unit.value('mixed', _('Mixed (e.g. 1 TB 250 GB)'));
 		field('advanced', form.Value, 'server', _('Reference server (IPv4:port)'), null, 'ip4addrport',
 			_('Manual HTTP test. Transfers up to 8 MiB each way per WAN. Save and apply the server before testing.'));
 
@@ -398,12 +428,16 @@ return view.extend({
 		option(form.Value, 'probe', _('Custom IPv4 probe'), null, 'ip4addrport', true);
 		option(form.Value, 'profile', _('Link identity (change when switching providers)'), null, 'uciname', true);
 
-		const state = E('strong', { 'role': 'status' }), totals = E('p'), warn = E('p'), logs = E('pre');
+		const state = E('strong', { 'role': 'status' }), warn = E('p'), logs = E('pre');
 		const lastSeen = E('p'), gameInfo = E('p'), measureInfo = E('p'), actionInfo = E('p', { 'role': 'status' });
 		const plot = graph(), detailText = E('pre', { style: 'white-space:pre-wrap' });
-		const diagnostics = E('details', { toggle: () => {
-			if (diagnostics.open) set(detailText, (current.links || []).map(diagnosticText).join('\n\n'));
-		} }, [E('summary', {}, [_('WAN diagnostics')]), detailText]);
+		const drawDiagnostics = () => {
+			if (diagnostics.open) set(detailText, [capabilityNotes(current), ...(current.links || []).map(diagnosticText)]
+				.filter(Boolean).join('\n\n'));
+		};
+		const diagnostics = E('details', { toggle: drawDiagnostics }, [E('summary', {}, [_('WAN diagnostics')]), detailText]);
+		const drawLog = () => { if (logPanel.open) set(logs, (current.log || []).join('\n')); };
+		const logPanel = E('details', { toggle: drawLog }, [E('summary', {}, [_('Log')]), logs]);
 		const columns = [_('WAN'), _('Status'), _('Download'), _('Upload'), _('RTT (IPv4 / IPv6)'), _('Load'),
 			_('Connections'), _('Received'), _('Sent'), _('Estimated down / up'), _('Planned share of new IPv4 flows')];
 		const table = E('div', { 'class': 'table' },
@@ -438,16 +472,16 @@ return view.extend({
 		const resetButton = action(_('Reset learning'), reset,
 			_('Reset learned speed estimates for all WANs? Network settings will be kept.'));
 		const panel = E('div', { 'class': 'cbi-section' }, [
-			E('h3', {}, [_('Status')]), state, lastSeen, totals, warn,
-			E('p', {}, [_('The planned IPv4 share is not measured traffic. IPv6 uses source prefixes.')]), gameInfo,
+			E('h3', {}, [_('Status')]), state, lastSeen, warn, gameInfo,
 			table, diagnostics, plot.node,
 			E('div', { 'class': 'cbi-section-actions' }, [measureButton, ' ', resetButton]),
 			measureInfo, actionInfo,
-			E('details', {}, [E('summary', {}, [_('Log')]), logs])
+			logPanel
 		]);
 		function update(d) {
 			current = d;
 			const links = d.links || [];
+			const trafficUnit = cfg('main', 'traffic_unit') || 'auto';
 			const sum = [0, 0];
 			const active = links.some(l => l.Share || l.Live6);
 			set(state, d.fetch_error || d.service_state === 'unknown' ? _('Status unavailable') :
@@ -458,12 +492,14 @@ return view.extend({
 				active ? _('Running') : _('Normal routing'));
 			if (d.time) last = d.time;
 			set(lastSeen, last ? _('Last update: %s').format(new Date(last * 1000).toLocaleTimeString()) : '');
-			set(warn, d.fetch_error || [capabilityNotes(d), capNote(data[5], links)].filter(Boolean).join(' / '));
-			if (diagnostics.open) set(detailText, links.map(diagnosticText).join('\n\n'));
+			set(warn, d.fetch_error || d.error || capNote(data[5], links));
+			warn.hidden = !warn.textContent;
+			drawDiagnostics();
 			const gameLink = links.find(l => l.GameShare > 0);
 			set(gameInfo, d.running && !d.error && d.game ? (gameLink ?
 				_('Game Mode: eligible IPv4 UDP prefers %s.').format(gameLink.Name) :
 				_('Game Mode: no preferred WAN.')) : '');
+			gameInfo.hidden = !gameInfo.textContent;
 			set(measureInfo, !d.running ? '' : d.measuring ? _('Measuring') :
 				d.measure_ready === false ? _('Set a reference server and include a WAN with an IPv4 path to measure.') :
 				d.measure_cooldown > 0 ? _('Next measurement in %s s.').format(d.measure_cooldown) :
@@ -471,8 +507,6 @@ return view.extend({
 					.format(d.measure_count * 16, d.measure_count) :
 				_('Up to 16 MiB per measured WAN, plus protocol overhead.'));
 			applyButtons();
-			for (const [name, cells] of rows)
-				if (!links.some(l => l.Name === name)) { cells[0].parentNode.remove(); rows.delete(name); }
 			for (const l of links) {
 				let cells = rows.get(l.Name);
 				if (!cells) {
@@ -484,14 +518,19 @@ return view.extend({
 					rate(l.Rate[0]), rate(l.Rate[1]), (l.Probe || [{ RTT: l.RTT }, {}]).map(p =>
 						p.RTT > 0 ? p.RTT.toFixed(1) + ' ms' : '—').join(' / '),
 					Math.round(l.Load * 100) + '%', d.counts ? l.Connections : '—',
-					size(l.Bytes[0]), size(l.Bytes[1]), l.Capacity.map(rate).join(' / '), (100 * l.Share / 1024).toFixed(1) + '%'];
+					size(l.Bytes[0], trafficUnit), size(l.Bytes[1], trafficUnit), l.Capacity.map(rate).join(' / '), (100 * l.Share / 1024).toFixed(1) + '%'];
 				values.forEach((v, i) => set(cells[i], v));
 				sum[0] += l.Rate[0]; sum[1] += l.Rate[1];
 			}
-			set(totals, d.running ? _('Download') + ' ' + rate(sum[0]) + ' / ' + _('Upload') + ' ' +
-				rate(sum[1]) + ' / ' + _('Router CPU') + ' ' + d.cpu.toFixed(1) + '% / ' + _('Net Merge RSS') + ' ' + size(d.rss) : '');
+			// WAN names are unique. After adding new rows we only need to look
+			// for removals if the two sets have different sizes.
+			if (rows.size !== links.length) {
+				const activeNames = new Set(links.map(l => l.Name));
+				for (const [name, cells] of rows)
+					if (!activeNames.has(name)) { cells[0].parentNode.remove(); rows.delete(name); }
+			}
 			if (d.running && d.time && d.time !== plotted) { plotted = d.time; plot.update(sum); }
-			set(logs, (d.log || []).join('\n'));
+			drawLog();
 		}
 		function refresh() {
 			if (busy || document.hidden || Date.now() < quietUntil) return Promise.resolve();
