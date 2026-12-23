@@ -68,3 +68,18 @@ func BenchmarkKernelScores(b *testing.B) {
 		s.KernelScores(time.Second, a, out)
 	}
 }
+func TestKernelSlowExplicitReference(t *testing.T) {
+	s := NewScheduler([]nics.Nic{nic("a", "192.0.2.1", 1)})
+	a := []KernelSample{{Name: "a", Live: true, Baseline: [2]float64{2e6, 16e3}, Rate: [2]float64{1e6, 1e6}}}
+	out := make([]KernelScore, 1)
+	s.KernelScores(time.Second, a, out)
+	if out[0].Capacity != a[0].Baseline {
+		t.Fatalf("ignored slow explicit reference: %v", out)
+	}
+	// A missing direction is not a capacity and cannot wipe a prior sample.
+	a[0].Baseline = [2]float64{3e6, 0}
+	s.KernelScores(0, a, out)
+	if out[0].Capacity != ([2]float64{3e6, 16e3}) {
+		t.Fatal(out)
+	}
+}

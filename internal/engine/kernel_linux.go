@@ -25,6 +25,10 @@ type KernelScore struct {
 	Weight, Game, Load float64
 }
 
+// A complete timed reference is evidence even below the passive activity floor.
+// Keep the same finite upper bound used when importing learned capacities.
+func validReferenceRate(b float64) bool { return b > 0 && b <= 1e6*bytesPerMbit }
+
 // KernelScores uses the shared rate learner and estimates directional headroom
 // without tracking sockets or running Tick's per-flow accounting pass.
 // Pass one sample per slot, in Update order. Slot keys include link identity.
@@ -48,7 +52,7 @@ func (s *Scheduler) KernelScores(dt time.Duration, samples []KernelSample, out [
 		sl.rtt[f] = a.RTT
 		sl.rateIn[f], sl.rateOut[f] = a.Rate[0], a.Rate[1]
 		for d, b := range a.Baseline {
-			if b >= minMeasuredPeak {
+			if validReferenceRate(b) {
 				sl.bandwidth[f][d] = b
 				sl.bandwidthSamples[f][d] = 3
 				sl.kernelLearn.direction[d].stale = 0

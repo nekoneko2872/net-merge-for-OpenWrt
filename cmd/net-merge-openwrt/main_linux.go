@@ -82,7 +82,7 @@ func (d *Controller) persist() {
 	dirty := false
 	for _, a := range data.Links {
 		for i, b := range a.Capacity[0] {
-			if b < 50000 || a.Samples[0][i] < 3 {
+			if b <= 0 || a.Samples[0][i] < 3 {
 				continue
 			}
 			changed := true
@@ -256,15 +256,7 @@ func (d *Controller) step(ctx context.Context) error {
 				d.cancel()
 				d.note("measurement finished")
 			} else {
-				for _, l := range t.Links {
-					if l.Key == m.Key {
-						if m.Err != nil {
-							d.note(l.Name + ": " + m.Err.Error())
-						} else {
-							l.Base = m.Rate
-						}
-					}
-				}
+				d.applyMeasurement(m)
 			}
 		default:
 		}

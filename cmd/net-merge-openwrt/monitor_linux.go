@@ -1,10 +1,7 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -262,96 +259,4 @@ func sampleCounters(t Topology, devs map[string][2]uint64, now time.Time) (lost 
 		l.Sampled = now
 	}
 	return lost
-}
-
-// Optional, administrator-provided HTTP reference server. One transfer at a
-// time, no redirects, DNS or user data. Bound both bytes and elapsed time.
-const referenceSize = 8 << 20
-
-type measurement struct {
-	Key  string
-	Rate [2]float64
-	Err  error
-}
-
-func measure(ctx context.Context, p Path, mark uint32, server string, up bool, buf []byte) (float64, error) {
-	conn, e := dial(ctx, p, mark, server)
-	if e != nil {
-		return 0, e
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
-	conn.SetDeadline(time.Now().Add(15 * time.Second))
-	method, path, size := "GET", "/__down?bytes=8388608", 0
-	if up {
-		method, path, size = "POST", "/__up", referenceSize
-	}
-	if _, e = fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", method, path, server, size); e != nil {
-		return 0, e
-	}
-	start := time.Now()
-	if up {
-		clear(buf)
-		for n := 0; n < referenceSize; n += len(buf) {
-			if _, e = conn.Write(buf); e != nil {
-				return 0, e
-			}
-		}
-	}
-	reader := bufio.NewReader(conn)
-	line, e := reader.ReadSlice('\n')
-	if e != nil || !strings.HasPrefix(string(line), "HTTP/1.1 2") && !strings.HasPrefix(string(line), "HTTP/1.0 2") {
-		return 0, fmt.Errorf("invalid reference response")
-	}
-	for i := 0; ; i++ {
-		line, e = reader.ReadSlice('\n')
-		if e != nil || i > 64 {
-			return 0, fmt.Errorf("invalid reference headers")
-		}
-		if len(line) == 2 {
-			break
-		}
-	}
-	if !up {
-		for n := 0; n < referenceSize; n += len(buf) {
-			if _, e = io.ReadFull(reader, buf); e != nil {
-				return 0, e
-			}
-		}
-	}
-	return referenceSize / time.Since(start).Seconds(), nil
-}
-func measureEligible(l *Link) bool { return l.Measure && l.Paths[0].Index != 0 }
-
-func measurementCount(t Topology) int {
-	n := 0
-	for _, l := range t.Links {
-		if measureEligible(l) {
-			n++
-		}
-	}
-	return n
-}
-
-func measureAll(ctx context.Context, t Topology, server string, results chan<- measurement) {
-	defer close(results)
-	buf := make([]byte, 32<<10)
-	for _, l := range t.Links {
-		if !measureEligible(l) || ctx.Err() != nil {
-			continue
-		}
-		m := measurement{Key: l.Key}
-		for d := range m.Rate {
-			m.Rate[d], m.Err = measure(ctx, l.Paths[0], l.mark(), server, d == 1, buf)
-			if m.Err != nil {
-				break
-			}
-		}
-		select {
-		case results <- m:
-		case <-ctx.Done():
-			return
-		}
-	}
 }

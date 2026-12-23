@@ -36,7 +36,7 @@ func (sl *Slot) observeKernelLink(a KernelSample, dt time.Duration) {
 		e := &k.direction[d]
 		cap := &sl.bandwidth[Fam4][d]
 		count := &sl.bandwidthSamples[Fam4][d]
-		if a.Baseline[d] >= minMeasuredPeak {
+		if validReferenceRate(a.Baseline[d]) {
 			continue // an explicit reference supersedes this passive interval
 		}
 		estimate := *cap

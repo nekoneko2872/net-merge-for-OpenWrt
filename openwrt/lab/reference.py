@@ -1,5 +1,6 @@
 """Private lab only. Serve synthetic reference data and identify the egress."""
 import sys
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DOWNLOAD = bytes(8 << 20)  # immutable payload shared by concurrent lab requests
@@ -12,7 +13,16 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        body = DOWNLOAD if self.path.startswith('/__down') else sys.argv[1].encode()
+        if self.path == '/__down':
+            body = DOWNLOAD  # legacy lab tool
+        elif self.path.startswith('/__down'):
+            match = re.fullmatch(r'/__down\?bytes=([0-9]{1,8})', self.path)
+            if not match or not 1 <= (size := int(match[1])) <= len(DOWNLOAD):
+                self.send_error(400, 'invalid download size')
+                return
+            body = memoryview(DOWNLOAD)[:size]
+        else:
+            body = sys.argv[1].encode()
         self.send_response(200)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
