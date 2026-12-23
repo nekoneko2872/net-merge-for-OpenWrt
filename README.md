@@ -6,14 +6,14 @@
 
 配布している APK は OpenWrt SNAPSHOT の qualcommax/ipq807x（aarch64_cortex-a53）向けです。LuCI と firewall4 が必要です。
 
-**v0.1.2以前からの移行は、今回だけ手動で行います。** v0.1.3でLuCIの更新機能を追加し、継続して使用する署名鍵に切り替えました。初回導入でも同じ手順を使います。
+**v0.1.2以前からの移行は、今回だけ手動で行います。** v0.1.3でLuCIの更新機能を追加し、継続して使用する署名鍵に切り替えました。初回導入でも同じ手順を使います。v0.1.3 以降をお使いの場合は LuCI の「ネットワーク → Net Merge → ソフトウェア更新 → 今すぐ確認」から更新できます。
 
 ルーターにSSHでログインし、rootで次のコマンドを実行してください。この段階では空き容量、配布物の署名、依存関係を確認します。
 
 ```sh
 f=$(mktemp) &&
-wget -O "$f" https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download/v0.1.3/install.sh &&
-echo "8639697e5362c3d9c65d5501055c453c60422463779b7fb8ed24f09b93ff9521  $f" | sha256sum -c - &&
+wget -O "$f" https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/download/v0.1.5/install.sh &&
+echo "8ba369bee3f9e0c2ef5797e3cd0d3d802d25317619e4f043d4bf4df5ab00d1d1  $f" | sha256sum -c - &&
 sh "$f" --check
 ```
 
@@ -23,7 +23,7 @@ sh "$f" --check
 sh "$f"
 ```
 
-[v0.1.3の配布ファイル](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/tag/v0.1.3)から本体、LuCI画面、日本語訳の3個を導入します。必要な空き容量の目安はoverlayに5.25 MiB、/tmpに3 MiBです。既存の `/etc/config/net-merge` は設定ファイルとして扱われます。更新後にLuCIを再読み込みしてください。
+[v0.1.5の配布ファイル](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/tag/v0.1.5)から本体、LuCI画面、日本語訳の3個を導入します。必要な空き容量の目安はoverlayに5,325 KiB、`/tmp`に2,745 KiBです。既存の `/etc/config/net-merge` は設定ファイルとして扱われます。更新後にLuCIを再読み込みしてください。
 
 必要なパッケージが足りない場合は、導入前の確認で止まります。別の SNAPSHOT からカーネルモジュールを取り寄せることはありません。
 `kmod-nf-conntrack-netlink` と `kmod-nft-connlimit` は任意です。未導入でも Net Merge 自体は利用できます。
@@ -38,7 +38,7 @@ LuCI の「ネットワーク → Net Merge → ソフトウェア更新」で�
 - 停電やインストールエラー時はロールバックを保証しません。LuCI の結果、`logread`、`apk query --from installed --fields name,version,status net-merge luci-app-net-merge luci-i18n-net-merge-ja` を確認してください。不揃い・破損は信頼する同じリリースの 3 APK で手動修復し、自動的な再インストールは行いません。
 - v0.1.3以降の公開鍵ファイル `net-merge-public.pem` のSHA-256は `bf421770760679bc1c15db95d876cc8c20f9d69aea4c7bb4e17e21d60c852621` です。インストーラーと更新機能は同じ値を照合し、検証した鍵を一時ディレクトリでだけ使用します。
 
-**配布する方へ**　正式リリースは `vX.Y.Z` タグとし、3個のAPKを同じ対象向けに共通バージョン `X.Y.Z-rN` で公開します。v0.1.3から継続使用する鍵で署名してください。配布には `net-merge-public.pem`、その鍵と3個のAPKだけを記した `SHA256SUMS`（小文字のSHA-256、半角スペース2個、ファイル名）、GitHubが生成する各アセットのSHA-256が必要です。鍵の変更時は手動移行が必要です。版を更新するときは初回導入スクリプトのファイル名、鍵、必要容量と、上記コマンドのスクリプトのハッシュも確認してください。
+**配布する方へ**　リポジトリ直下の `install.sh` は[配布用スクリプトの生成](openwrt/lab/PERFORMANCE-RELEASE.ja.md)に使うテンプレートです。導入には上記のリリースに添付されたスクリプトを使ってください。正式リリースは `vX.Y.Z` タグとし、3個のAPKを同じ対象向けに共通バージョン `X.Y.Z-rN` で公開します。v0.1.3から継続使用する鍵で署名してください。配布には `net-merge-public.pem`、その鍵と3個のAPKだけを記した `SHA256SUMS`（小文字のSHA-256、半角スペース2個、ファイル名）、GitHubが生成する各アセットのSHA-256が必要です。鍵の変更時は手動移行が必要です。版を更新するときは初回導入スクリプトのファイル名、鍵、必要容量と、上記コマンドのスクリプトのハッシュも確認してください。
 
 ## 最初の設定
 
