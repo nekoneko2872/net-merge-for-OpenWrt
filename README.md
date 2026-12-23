@@ -22,6 +22,7 @@
 
 - 必須：LuCI、firewall4（nftables）、netifd、procd、永続的に書き込めるルートまたは overlay。ルーターから GitHub API と配布ファイルのリダイレクト先へ HTTPS で接続できること。
 - 配布 APK を使えるのは、**そのリリースに機器の APK アーキテクチャと一致する本体がある場合のみ**です。`cat /etc/apk/arch`（ファイルがなければ `apk --print-arch`）で確認できます。旧形式の配布物（例：[v0.1.5](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases/tag/v0.1.5)）は `qualcommax/ipq807x`・`aarch64_cortex-a53` 専用です。
+- Airターミナル5（CKB01）の一部の OpenWrt 構成では、8 つのシステムディレクトリが永続 ext4 overlay に個別マウントされている場合も検査対象です。RAM のみの構成は対象外です。対象の Air5 で v0.1.6 を使用中の場合は、この新しい SSH 手順で一度更新してください。
 - APK がない機種は、[対象 SDK でのビルド](openwrt/RELEASE.md)を参照してください。ビルド対象に入っていても全機種実機検証済みという意味ではありません。
 - 対象外：[24.10 以前](https://lists.openwrt.org/pipermail/openwrt-announce/2026-December/000091.html)の opkg／IPK 世代、ベンダー独自ファームウェア、initramfs のみで動作している環境。カーネルモジュールを別の OpenWrt ビルドから流用しないでください。
 
@@ -29,7 +30,7 @@
 
 ### 最新の安定版（通常はこちら）
 
-ルーターへ SSH でログインし、root で次を実行します。**引数で版を指定しなければ GitHub Releases の最新安定版**が対象です。取得 URL と SHA-256 は導入スクリプトを固定するためのもので、インストールする版は固定しません。まずダウンロード、空き容量、APK の署名・依存関係を検査します。`--check` ではインストールしません。
+ルーターへ SSH でログインし、root で次を実行します。**引数で版を指定しなければ GitHub Releases の最新安定版**が対象です。取得 URL と SHA-256 は導入スクリプトを固定するためのもので、インストールする版は固定しません。まずダウンロード、空き容量、APK の署名・依存関係を検査し、対話的に適用を確認します。
 
 ```sh
 nm_install() (
@@ -37,27 +38,25 @@ nm_install() (
     f=$(mktemp) || exit 1
     trap 'rm -f "$f"' EXIT
     wget -T 20 --header='Accept: application/vnd.github.raw+json' -O "$f" \
-        'https://api.github.com/repos/nekoneko2872/net-merge-for-OpenWrt/git/blobs/11867be9e56e22572be14a015cc6a407fb0cffde' || exit 1
-    printf '%s  %s\n' '33bef62d4003a75b6e8dce00eea5b47084e273b47e49c51afcfdf511168ce52d' "$f" | sha256sum -c - || exit 1
+        'https://api.github.com/repos/nekoneko2872/net-merge-for-OpenWrt/git/blobs/7c8ede013b1da28f19a1d65c448e7eda2e5636d4' || exit 1
+    printf '%s  %s\n' '8d7621ea6f1f9e7bb84554911cf6901675b3b9d032e84822f4da440eb8bb345f' "$f" | sha256sum -c - || exit 1
     sh "$f" "$@"
 )
-nm_install --check
+nm_install --confirm
 ```
 
-合格したら、同じ SSH セッションで次を実行します。本体・LuCI 画面・日本語訳の 3 パッケージが入ります。初期状態では回線分散はオフです。確認時と同じ版を必ず入れたい場合は、下の手順でタグを指定してください。
+事前確認に合格し、予定の 3 パッケージだけが表示されたら `y` を入力します。検証済みのファイルをそのまま使用するため、確認と適用で再ダウンロードしません。初期状態では回線分散はオフです。
 
-```sh
-nm_install
-```
+確認だけで終了する場合は `nm_install --check`、非対話で適用する場合は `nm_install` を使います。各ファイルは通常の GitHub Releases から取得し、直通接続に失敗した場合は API 経由に切り替えます。
 
-`sha256sum` が不一致なら実行しないでください。ファイルを破棄し、このリポジトリの README からやり直してください。未公開のチェックアウトでは、上の URL はまだ存在せず 404 になります。その場合は、手元のチェックアウトの `install.sh` をルーターへコピーし、そのファイルを `sh ./install.sh --check`、合格後に `sh ./install.sh` の順で実行してください。取得できる APK は、いずれの方法でも**公開済みのものだけ**です。
+`sha256sum` が不一致なら実行しないでください。ファイルを破棄し、このリポジトリの README からやり直してください。未公開のチェックアウトでは、上の URL はまだ存在せず 404 になります。その場合は、手元のチェックアウトの `install.sh` をルーターへコピーし、そのファイルを `sh ./install.sh --confirm` で実行してください。取得できる APK は、いずれの方法でも**公開済みのものだけ**です。
 
 ### 過去のリリースを指定する
 
 初回導入で版を固定するには、上で定義した関数に[リリース一覧](https://github.com/nekoneko2872/net-merge-for-OpenWrt/releases)のタグを渡します。例は v0.1.5 です。指定できるのは共通の配布署名鍵と必要な検証ファイルが揃う安定版（v0.1.3 以降）に限ります。対象機種・署名・依存関係の検査は省略しません。導入済みの新版を強制的にダウングレードする手順ではありません。
 
 ```sh
-nm_install --version v0.1.5 --check && nm_install --version v0.1.5
+nm_install --version v0.1.5 --confirm
 ```
 
 ## 最初の設定
@@ -67,7 +66,7 @@ nm_install --version v0.1.5 --check && nm_install --version v0.1.5
 3. WAN ごとに別々の固定スロット番号を指定します（例：固定回線は 1、テザリングは 2）。**同時に使うなら同じ優先順位**、予備にするなら予備側の数字を大きくします。
 4. 有効にして「保存＆適用」を押します。再起動後も使う場合は自動起動もオンにしてください。
 
-**通信量の表示（開発版）**：詳細設定の「通信量の単位」で、WAN の受信量・送信量に **自動／TB 優先／GB 優先／MB 優先／複合**を選べます。複合は `1 TB 250 GB` のように表示します（1 GB = 1000 MB）。速度・推定帯域は別の値なので、この設定にかかわらず bit/s・Mbit/s・Gbit/s などを自動で使い分けます。
+**通信量の表示**：詳細設定の「通信量の単位」で、WAN の受信量・送信量に **自動／TB 優先／GB 優先／MB 優先／複合**を選べます。複合は `1 TB 250 GB` のように表示します（1 GB = 1000 MB）。速度・推定帯域は別の値なので、この設定にかかわらず bit/s・Mbit/s・Gbit/s などを自動で使い分けます。
 
 ## 更新とトラブルシューティング
 
