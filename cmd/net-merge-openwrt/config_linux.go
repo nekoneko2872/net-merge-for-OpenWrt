@@ -317,7 +317,10 @@ func defaultGateway(n Interface, f int, probeIP netip.Addr) (string, bool) {
 func topology(c Config) (Topology, error) {
 	var dump struct{ Interface []Interface }
 	if e := ubus("network.interface", "dump", "{}", &dump); e != nil {
-		return Topology{}, e
+		return Topology{}, snapshotReadError{e}
+	}
+	if dump.Interface == nil {
+		return Topology{}, snapshotReadError{errors.New("netifd dump missing interface array")}
 	}
 	interfaces := map[string]Interface{}
 	for _, n := range dump.Interface {

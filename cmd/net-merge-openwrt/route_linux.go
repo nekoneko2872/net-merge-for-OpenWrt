@@ -2,11 +2,12 @@ package main
 
 import (
 	"fmt"
-	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
 	"net"
 	"net/netip"
 	"sort"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 var families = [2]int{unix.AF_INET, unix.AF_INET6}
@@ -14,7 +15,7 @@ var families = [2]int{unix.AF_INET, unix.AF_INET6}
 func localRoutes(t *Topology, c Config) error {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		return err
+		return snapshotReadError{err}
 	}
 	seen := map[string]bool{}
 	for _, a := range addrs {
@@ -89,13 +90,39 @@ func tableRoute(f int, p Path, table, mtu int) netlink.Route {
 // Never replace foreign routes. Reconciliation is separate from health and
 // weight changes, so a probe failure cannot tear down existing paths.
 func routes(c Config, t Topology, remove bool) error {
+	plan, err := readRoutePlan(c, t, remove, netlink.RuleList, func(f int) ([]netlink.Route, error) {
+		return netlink.RouteListFiltered(f, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
+	})
+	if err != nil {
+		return err
+	}
+	for _, change := range plan {
+		if err := change(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Stage both address families' changes before the first mutation. A dump
+// interrupted in the second family must not be mistaken for a read-only
+// error if the first family is already known to have drifted.
+func readRoutePlan(c Config, t Topology, remove bool, getRules func(int) ([]netlink.Rule, error), getRoutes func(int) ([]netlink.Route, error)) ([]func() error, error) {
+	var plan []func() error
+	knownDrift := false
+	readFailure := func(e error) error {
+		if knownDrift || len(plan) != 0 {
+			return fmt.Errorf("route snapshot incomplete with known drift: %w", e)
+		}
+		return snapshotReadError{e}
+	}
 	for fi, f := range families {
 		if fi == 1 && !c.IPv6 && !remove {
 			continue
 		}
-		rules, e := netlink.RuleList(f)
+		rules, e := getRules(f)
 		if e != nil {
-			return e
+			return nil, readFailure(e)
 		}
 		have := map[int]bool{}
 		want := map[int]netlink.Route{}
@@ -110,19 +137,26 @@ func routes(c Config, t Topology, remove bool) error {
 			id := r.Priority - routeBase
 			if ours(r) {
 				if _, ok := want[id]; !ok && !(id == 0 && len(want) > 0) {
-					if e = netlink.RuleDel(&r); e != nil {
-						return e
-					}
+					plan = append(plan, func() error { return netlink.RuleDel(&r) })
 				} else {
 					have[id] = true
 				}
 			} else if !remove && len(want) > 0 && (id >= 0 && id <= maxLinks || r.Table > routeBase && r.Table <= routeBase+maxLinks) {
-				return fmt.Errorf("policy rule conflict at priority %d", r.Priority)
+				return nil, fmt.Errorf("policy rule conflict at priority %d", r.Priority)
 			}
 		}
-		list, e := netlink.RouteListFiltered(f, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
+		if len(want) > 0 && !have[0] {
+			knownDrift = true
+		}
+		for id := range want {
+			if !have[id] {
+				knownDrift = true
+				break
+			}
+		}
+		list, e := getRoutes(f)
 		if e != nil {
-			return e
+			return nil, readFailure(e)
 		}
 		matched := map[int]bool{}
 		for _, r := range list {
@@ -137,7 +171,7 @@ func routes(c Config, t Topology, remove bool) error {
 			}
 			if r.Protocol != protocol || bits != 0 {
 				if ok {
-					return fmt.Errorf("routing table %d in use", r.Table)
+					return nil, fmt.Errorf("routing table %d in use", r.Table)
 				}
 				continue
 			}
@@ -145,27 +179,19 @@ func routes(c Config, t Topology, remove bool) error {
 				matched[id] = true
 				continue
 			}
-			if e = netlink.RouteDel(&r); e != nil {
-				return e
-			}
+			plan = append(plan, func() error { return netlink.RouteDel(&r) })
 		}
 		if len(want) > 0 && !have[0] {
-			if e = netlink.RuleAdd(rule(f, 0, true)); e != nil {
-				return e
-			}
+			plan = append(plan, func() error { return netlink.RuleAdd(rule(f, 0, true)) })
 		}
 		for id, r := range want {
 			if !matched[id] {
-				if e = netlink.RouteAdd(&r); e != nil {
-					return e
-				}
+				plan = append(plan, func() error { return netlink.RouteAdd(&r) })
 			}
 			if !have[id] {
-				if e = netlink.RuleAdd(rule(f, id, false)); e != nil {
-					return e
-				}
+				plan = append(plan, func() error { return netlink.RuleAdd(rule(f, id, false)) })
 			}
 		}
 	}
-	return nil
+	return plan, nil
 }

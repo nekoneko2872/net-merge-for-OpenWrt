@@ -30,6 +30,7 @@ type Controller struct {
 	counts                         Counts
 	probes                         probeSet
 	scanned                        time.Time
+	snapshot                       snapshotGrace
 	sched                          *engine.Scheduler
 	samples                        []engine.KernelSample
 	scores                         []engine.KernelScore
@@ -230,18 +231,8 @@ func reconcileInterval(t Topology) time.Duration {
 }
 
 func (d *Controller) step(ctx context.Context) error {
-	now := time.Now()
-	if !now.Before(d.refresh) {
-		d.scanned = now
-		t, e := topology(d.c)
-		if e != nil {
-			return e
-		}
-		if e = routes(d.c, t, false); e != nil {
-			return e
-		}
-		d.updateTopology(t)
-		d.refresh = now.Add(reconcileInterval(t))
+	if err := d.reconcile(time.Now, topology, routes); err != nil {
+		return err
 	}
 	t := d.topo
 	lost, e := counters(t)
@@ -249,6 +240,7 @@ func (d *Controller) step(ctx context.Context) error {
 		return e
 	}
 	if lost {
+		d.snapshot = snapshotGrace{} // counters confirmed a path vanished
 		d.refresh = time.Time{}
 		d.note("uplink disconnected; refreshing routes")
 	}
@@ -422,6 +414,7 @@ func (d *Controller) startMeasure(ctx context.Context) {
 }
 
 func (d *Controller) cleanup() error {
+	d.snapshot = snapshotGrace{}
 	d.probes.stop()
 	if d.results != nil {
 		d.cancel()
@@ -431,7 +424,15 @@ func (d *Controller) cleanup() error {
 		l.Health = [2]Health{}
 	}
 	os.Remove(runDir + "/status.json")
-	return errors.Join(d.fw.remove(), routes(d.c, Topology{}, true))
+	fwErr := d.fw.remove()
+	if fwErr == nil {
+		// No selectors survived a successful cleanup. A read-only grace
+		// period never enters here, so it keeps reporting the applied shares.
+		for _, l := range d.topo.Links {
+			l.Share, l.GameShare = 0, 0
+		}
+	}
+	return errors.Join(fwErr, routes(d.c, Topology{}, true))
 }
 func run() error {
 	if e := os.MkdirAll(runDir, 0700); e != nil {
