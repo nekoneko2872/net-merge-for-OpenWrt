@@ -150,9 +150,13 @@ func (m mount) writableDisk(loopOK func(string) bool) bool {
 
 // apk's non-repository protection is intended for diskless systems. The
 // override is never passed on initramfs, RAM overlays or unknown layouts.
-func installStore(mounts []byte, loopOK func(string) bool) (string, error) {
+var splitDirs = [...]string{"/bin", "/etc", "/lib", "/opt", "/root", "/sbin", "/usr", "/www"}
+
+func installStore(mounts []byte, loopOK func(string) bool, identity func(string) string, splitDirsOK func() bool) (string, error) {
 	var root, overlay mount
-	nestedUpper := false
+	nestedUpper, unsafeSplit := false, false
+	var split [len(splitDirs)]bool
+	var roots, stores int
 	for line := range strings.SplitSeq(string(mounts), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 4 {
@@ -160,12 +164,32 @@ func installStore(mounts []byte, loopOK func(string) bool) (string, error) {
 		}
 		switch f[1] {
 		case "/":
+			roots++
 			root = mount{f[0], f[2], f[3]}
 		case "/overlay":
+			stores++
 			overlay = mount{f[0], f[2], f[3]}
 		default:
 			if f[1] == "/overlay/upper" || strings.HasPrefix(f[1], "/overlay/upper/") {
 				nestedUpper = true
+			}
+			if strings.HasPrefix(f[1], "/overlay/") {
+				unsafeSplit = true
+			}
+			for i, dir := range splitDirs {
+				if strings.HasPrefix(f[1], dir+"/") {
+					unsafeSplit = true
+				}
+				if f[1] != dir {
+					continue
+				}
+				m := mount{f[0], f[2], f[3]}
+				if split[i] || m.fs != "overlay" || !m.hasOption("rw") || m.hasOption("ro") ||
+					!m.hasOption("lowerdir="+dir) || !m.hasOption("upperdir=/overlay/upper"+dir) ||
+					!m.hasOption("workdir=/overlay/work"+dir) {
+					unsafeSplit = true
+				}
+				split[i] = true
 			}
 		}
 	}
@@ -176,7 +200,44 @@ func installStore(mounts []byte, loopOK func(string) bool) (string, error) {
 		root.hasOption("upperdir=/overlay/upper") && overlay.writableDisk(loopOK) && !nestedUpper {
 		return "/overlay", nil
 	}
+	// Some Air5 systems boot a tmpfs root but persist all installed payload and
+	// APK database directories as separate overlay mounts on one ext4 disk.
+	// Do not infer persistence merely from /overlay existing or being writable.
+	if roots == 1 && stores == 1 && root.fs == "tmpfs" && root.source == "tmpfs" &&
+		root.hasOption("rw") && !root.hasOption("ro") && !unsafeSplit && overlay.fs == "ext4" &&
+		overlay.writableDisk(loopOK) && blockPath.MatchString(overlay.source) && diskName.MatchString(identity(overlay.source)) {
+		for _, ok := range split {
+			if !ok {
+				return "", errors.New("incomplete persistent directory overlays")
+			}
+		}
+		if !splitDirsOK() {
+			return "", errors.New("cannot verify physical overlay directories")
+		}
+		return "/overlay", nil
+	}
 	return "", errors.New("apk update requires a writable persistent root or OpenWrt /overlay; refusing RAM-only or unrecognized storage")
+}
+
+func splitDirsOnDisk() bool {
+	check := func(path string) bool {
+		fi, err := os.Lstat(path)
+		return err == nil && fi.IsDir()
+	}
+	if !check("/overlay") {
+		return false
+	}
+	for _, base := range []string{"/overlay/upper", "/overlay/work"} {
+		if !check(base) {
+			return false
+		}
+		for _, dir := range splitDirs {
+			if !check(base + dir) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func persistentStore() (string, error) {
@@ -184,7 +245,7 @@ func persistentStore() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cannot check persistent storage: %w", err)
 	}
-	path, err := installStore(mounts, persistentLoop)
+	path, err := installStore(mounts, persistentLoop, blockIdentity, splitDirsOnDisk)
 	if err == nil && path == "/overlay" {
 		fi, e := os.Lstat("/overlay/upper")
 		if e != nil || !fi.IsDir() {

@@ -50,18 +50,48 @@ persistent_store() {
 	function rw(opts) {return ("," opts ",") ~ /,rw,/ && ("," opts ",") !~ /,ro,/}
 	function disk(src,fs) {return src !~ /^(tmpfs|ramfs|rootfs|\/dev\/(ram|zram))/ &&
 		fs ~ /^(ext4|f2fs|btrfs|jffs2|ubifs|xfs)$/}
-	$2=="/" {root=$1; fs=$3; opts=$4}
-	$2=="/overlay" {overlay=$1; ofs=$3; oopt=$4}
+	BEGIN {split("/bin /etc /lib /opt /root /sbin /usr /www", dirs, " ")}
+    $2=="/" {roots++; root=$1; fs=$3; opts=$4}
+	$2=="/overlay" {stores++; overlay=$1; ofs=$3; oopt=$4}
 	$2=="/overlay/upper" || index($2,"/overlay/upper/")==1 {nested=1}
-	END {
-		if (!rw(opts)) exit 1
+	index($2,"/overlay/")==1 {bad_split=1}
+    {
+        for (i in dirs) {
+            d=dirs[i]
+            if (index($2,d "/")==1) bad_split=1
+            if ($2!=d) continue
+            o="," $4 ","
+            if (seen[d]++ || $3!="overlay" || !rw($4) || !index(o,",lowerdir=" d ",") ||
+                !index(o,",upperdir=/overlay/upper" d ",") || !index(o,",workdir=/overlay/work" d ",")) bad_split=1
+        }
+    }
+    END {
+        if (!rw(opts)) exit 1
 		if (disk(root,fs)) {print "/ " root; exit}
 		if ((fs=="overlay" || fs=="overlayfs") && ("," opts ",") ~ /,upperdir=\/overlay\/upper,/ &&
 		    !nested && rw(oopt) && disk(overlay,ofs)) {print "/overlay " overlay; exit}
+        if (fs=="tmpfs" && root=="tmpfs" && roots==1 && stores==1 && !bad_split &&
+            ofs=="ext4" && rw(oopt) && overlay ~ /^\/dev\/[a-zA-Z0-9_-]+$/) {
+            for (i in dirs) if (seen[dirs[i]]!=1) exit 1
+            print "split " overlay; exit
+        }
 		exit 1
 	}' "$1") || return 1
 	source=${candidate#* }
-	case "$source" in /dev/loop*) loop_backing_ok "$source" || return 1;; esac
+	case "$candidate" in
+        split\ *)
+            [ -d /overlay ] && [ ! -L /overlay ] || return 1
+            for base in /overlay/upper /overlay/work; do
+                [ -d "$base" ] && [ ! -L "$base" ] || return 1
+                for sub in bin etc lib opt root sbin usr www; do
+                    [ -d "$base/$sub" ] && [ ! -L "$base/$sub" ] || return 1
+                done
+            done
+            kernel=$(block_kernel_name "$source") || return 1
+            printf '%s\n' "$kernel" | grep -Eq '^(sd[a-z]+[0-9]*|vd[a-z]+[0-9]*|xvd[a-z]+[0-9]*|nvme[0-9]+n[0-9]+(p[0-9]+)?|mmcblk[0-9]+(p[0-9]+)?|mtdblock[0-9]+)$' || return 1
+            printf '%s\n' '/overlay'; return;;
+    esac
+    case "$source" in /dev/loop*) loop_backing_ok "$source" || return 1;; esac
 	printf '%s\n' "${candidate%% *}"
 }
 space() {

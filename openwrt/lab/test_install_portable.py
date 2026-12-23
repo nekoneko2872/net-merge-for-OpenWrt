@@ -210,3 +210,29 @@ class InstallerTests(unittest.TestCase):
         (self.d/'mounts').write_text('tmpfs / tmpfs rw 0 0\n')
         self.run_script()
         self.assertNotIn('wget',(self.d/'log').read_text())
+
+    def test_air5_split_overlay(self):
+        # Exercise the installer detection itself, substituting only /sys device
+        # lookup and the backing directories (the fixture has no block device).
+        base=self.d/'overlay'
+        dirs=("bin","etc","lib","opt","root","sbin","usr","www")
+        for top in ('upper','work'):
+            for sub in dirs: (base/top/sub).mkdir(parents=True)
+        script=(ROOT/'install.sh').read_text().split('install_net_merge "$@"')[0]
+        script=script.replace('for base in /overlay/upper /overlay/work','for base in '+str(base/'upper')+' '+str(base/'work'))
+        script=script.replace('[ -d /overlay ] && [ ! -L /overlay ]','[ -d "'+str(base)+'" ] && [ ! -L "'+str(base)+'" ]')
+        self.sh.write_text(script+'\nblock_kernel_name() { [ "$1" = /dev/sdb ] && echo sdb; }\npersistent_store "$1"\n')
+        m=self.d/'mounts'
+        valid="tmpfs / tmpfs rw,relatime 0 0\n/dev/sdb /overlay ext4 rw,noatime 0 0\n"
+        valid+=''.join(f'overlayfs:/{d} /{d} overlay rw,noatime,lowerdir=/{d},upperdir=/overlay/upper/{d},workdir=/overlay/work/{d} 0 0\n' for d in dirs)
+        for mounts,ok in [(valid,True),(valid.replace(" /usr overlay"," /other overlay"),False),
+                (valid.replace("rw,noatime,lowerdir=/etc","ro,noatime,lowerdir=/etc"),False),
+                (valid.replace("ext4 rw","ext4 ro"),False), (valid.replace("/dev/sdb","/dev/zram0"),False),
+                (valid.replace("upperdir=/overlay/upper/lib","upperdir=/tmp/lib"),False),
+                (valid.replace("workdir=/overlay/work/www","workdir=/overlay/work/etc"),False),
+                (valid+"tmpfs /overlay/work/bin tmpfs rw 0 0\n",False),
+                (valid+"tmpfs /lib/apk tmpfs rw 0 0\n",False)]:
+            m.write_text(mounts)
+            res=subprocess.run(['sh',str(self.sh),str(m)],capture_output=True,text=True)
+            self.assertEqual(res.returncode==0,ok,res.stderr)
+            if ok: self.assertEqual(res.stdout.strip(),'/overlay')

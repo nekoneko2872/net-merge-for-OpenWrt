@@ -92,7 +92,7 @@ func TestInstallStore(t *testing.T) {
 		{ext + overlay + "tmpfs /overlay tmpfs rw 0 0\n", ""},
 		{"", ""},
 	} {
-		p, err := installStore([]byte(tc.mounts), func(string) bool { return false })
+		p, err := installStore([]byte(tc.mounts), func(string) bool { return false }, blockIdentity, func() bool { return true })
 		if p != tc.want || (err == nil) != (tc.want != "") {
 			t.Fatal(tc, p, err)
 		}
@@ -181,8 +181,47 @@ func TestLoopBackingProof(t *testing.T) {
 	}
 
 	mounts := []byte("/dev/loop0 /overlay ext4 rw,relatime 0 0\noverlayfs:/overlay / overlay rw,upperdir=/overlay/upper,workdir=/overlay/work 0 0\n")
-	got, err := installStore(mounts, func(s string) bool { return s == "/dev/loop0" })
+	got, err := installStore(mounts, func(s string) bool { return s == "/dev/loop0" }, blockIdentity, func() bool { return true })
 	if got != "/overlay" || err != nil {
 		t.Fatal(got, err)
+	}
+}
+
+func TestSplitOverlayDisk(t *testing.T) {
+	root := "tmpfs / tmpfs rw,relatime 0 0\n/dev/sdb /overlay ext4 rw,noatime 0 0\n"
+	var parts string
+	for _, d := range splitDirs {
+		parts += "overlayfs:" + d + " " + d + " overlay rw,noatime,lowerdir=" + d + ",upperdir=/overlay/upper" + d + ",workdir=/overlay/work" + d + " 0 0\n"
+	}
+	valid := root + parts
+	for _, tc := range []struct {
+		name, mounts, device string
+		dirs, ok             bool
+	}{
+		{"actual", valid, "sdb", true, true},
+		{"other mount points", valid + "proc /proc proc rw 0 0\n", "sdb", true, true},
+		{"RAM alias", valid, "zram0", true, false}, {"unknown device", valid, "", true, false},
+		{"symlink in uppers", valid, "sdb", false, false},
+		{"read-only disk", strings.Replace(valid, "ext4 rw", "ext4 ro", 1), "sdb", true, false},
+		{"missing directory", strings.Replace(valid, " /lib overlay", " /other overlay", 1), "sdb", true, false},
+		{"wrong upper", strings.Replace(valid, "upperdir=/overlay/upper/lib", "upperdir=/tmp/lib", 1), "sdb", true, false},
+		{"wrong work", strings.Replace(valid, "workdir=/overlay/work/usr", "workdir=/tmp/usr", 1), "sdb", true, false},
+		{"wrong lower", strings.Replace(valid, "lowerdir=/etc", "lowerdir=/tmp/etc", 1), "sdb", true, false},
+		{"read-only payload", strings.Replace(valid, "/usr overlay rw", "/usr overlay ro", 1), "sdb", true, false},
+		{"nested db", valid + "tmpfs /lib/apk tmpfs rw 0 0\n", "sdb", true, false},
+		{"nested work", valid + "tmpfs /overlay/work/bin tmpfs rw 0 0\n", "sdb", true, false},
+		{"duplicate", valid + parts, "sdb", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, err := installStore([]byte(tc.mounts), func(string) bool { return false }, func(p string) string {
+				if p != "/dev/sdb" {
+					t.Fatalf("unexpected device %q", p)
+				}
+				return tc.device
+			}, func() bool { return tc.dirs })
+			if (err == nil) != tc.ok || tc.ok && path != "/overlay" {
+				t.Fatalf("%q %v", path, err)
+			}
+		})
 	}
 }
