@@ -44,7 +44,7 @@ func TestFailedStatusWriteDoesNotFailControlTick(t *testing.T) {
 	var calls int
 	d := Controller{sched: engine.NewScheduler(nil), refresh: time.Now().Add(time.Hour)}
 	d.statusWriter = func(_ string, _ []byte) error { calls++; return errors.New("full tmpfs") }
-	if err := d.fw.install(d.c, d.topo, "", choices(d.c, d.topo), func(string) error { return nil }); err != nil {
+	if err := d.fw.install(d.c, d.topo, "", func(string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {

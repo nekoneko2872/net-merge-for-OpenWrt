@@ -39,7 +39,7 @@ func TestOptionalRules(t *testing.T) {
 	unsupported := errors.New("unsupported")
 	for _, want := range []features{{true, true}, {false, true}, {true, false}, {}} {
 		var fw Firewall
-		err := fw.install(c, top, "", choices(c, top), func(batch string) error {
+		err := fw.install(c, top, "", func(batch string) error {
 			if !want.connlimit && strings.Contains(batch, "ct count") ||
 				!want.timeout && strings.Contains(batch, "ct timeout") {
 				return unsupported
@@ -52,7 +52,7 @@ func TestOptionalRules(t *testing.T) {
 		}
 	}
 	var fw Firewall
-	if err := fw.install(c, top, "", "", func(string) error { return unsupported }); err == nil || fw.body != "" {
+	if err := fw.install(c, top, "", func(string) error { return unsupported }); err == nil || fw.body != "" {
 		t.Fatal("masked failure of mandatory rules")
 	}
 }
@@ -98,7 +98,7 @@ func TestAllocation(t *testing.T) {
 	if x := shares(c, top, false); x[0] != 1024 {
 		t.Fatal(x)
 	}
-	if strings.Contains(choices(c, top), "flush table") {
+	if strings.Contains(allocationFor(c, top).render(top), "flush table") {
 		t.Fatal("weight change discarded state")
 	}
 }
@@ -185,13 +185,16 @@ func TestGameMatchesOnlySelectedClient(t *testing.T) {
 	a := &Link{Policy: Policy{ID: 1, Weight: 1, Priority: 1}, Health: [2]Health{{Live: true}}, Score: engine.KernelScore{Game: 1}}
 	b := &Link{Policy: Policy{ID: 2, Weight: 1, Priority: 1}, Health: [2]Health{{Live: true}}, Score: engine.KernelScore{Game: 2}}
 	c.Manual = true
-	out := choices(c, Topology{Links: []*Link{a, b}})
+	top := Topology{Links: []*Link{a, b}}
+	sel := allocationFor(c, top)
+	out := sel.render(top)
+	sel.publish(top)
 	if !strings.Contains(out, "ip saddr { 192.168.1.10, 192.168.1.20 } meta l4proto udp ct mark set 0x4e4d0002 return") ||
 		!strings.Contains(out, "ct mark set numgen random mod 1024") || a.Share != 512 || b.Share != 512 ||
 		a.GameShare != 0 || b.GameShare != bucketCount {
 		t.Fatal(out, a, b)
 	}
-	if strings.Contains(choices(c, Topology{}), "return return") {
+	if strings.Contains(allocationFor(c, Topology{}).render(Topology{}), "return return") {
 		t.Fatal("empty uplink selection must use valid nft syntax")
 	}
 	for _, invalid := range []string{"192.168.1.0/24", "192.168.1.20; drop", "2001:db8::1"} {

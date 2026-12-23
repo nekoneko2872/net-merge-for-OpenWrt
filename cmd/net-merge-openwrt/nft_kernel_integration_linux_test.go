@@ -220,6 +220,74 @@ add rule inet net_merge caps ip daddr 198.18.0.42 udp dport 34219 ct mark 0x4e4d
 	if count("qa_observe", "offered") != markBefore+1 {
 		t.Fatal("withdrawn local prefix still excluded")
 	}
+	// Drive one bidirectional UDP connection into ESTABLISHED and observe the
+	// packet mark *after* the output hook. A stored ct mark alone does not
+	// show either restoring or correctly bypassing it for an existing flow.
+	a.Limit = [2]float64{}
+	sync()
+	if err := nft(`add chain inet qa_observe out_mark { type filter hook output priority -144; policy accept; }
+add counter inet qa_observe restored
+add counter inet qa_observe bypassed
+add rule inet qa_observe out_mark udp dport 34220 ct direction original ct state established ct mark 0x4e4d0001 meta mark 0x4e4d0001 counter name restored
+add rule inet qa_observe out_mark udp dport 34220 ct direction original ct state established ct mark 0x4e4d0001 meta mark 0 counter name bypassed
+`); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := &net.UDPAddr{IP: dst.IP, Port: 34220}
+	srv, err := net.ListenUDP("udp4", endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	client, err := net.DialUDP("udp4", nil, endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	end := time.Now().Add(5 * time.Second)
+	_ = srv.SetDeadline(end)
+	_ = client.SetDeadline(end)
+	send := func() {
+		t.Helper()
+		if _, err := client.Write([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send()
+	var msg [1]byte
+	_, peer, err := srv.ReadFromUDP(msg[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = srv.WriteToUDP(msg[:], peer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.Read(msg[:]); err != nil {
+		t.Fatal(err)
+	}
+	send()
+	if count("qa_observe", "restored") != 1 {
+		t.Fatal("established mark not restored")
+	}
+	topo.Local[0] = []string{"198.18.0.42/32"}
+	sync()
+	send()
+	if count("qa_observe", "bypassed") != 1 {
+		t.Fatal("new local prefix did not bypass existing flow")
+	}
+	topo.Local[0] = nil
+	a.Health[0].Live = false
+	sync()
+	send()
+	if count("qa_observe", "bypassed") != 2 {
+		t.Fatal("inactive WAN restored an established mark")
+	}
+	a.Health[0].Live = true
+	sync()
+	send()
+	if count("qa_observe", "restored") != 2 {
+		t.Fatal("restoration did not recover")
+	}
 	if err := fw.remove(); err != nil {
 		t.Fatal(err)
 	}

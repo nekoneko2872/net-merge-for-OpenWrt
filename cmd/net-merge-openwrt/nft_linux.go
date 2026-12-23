@@ -173,29 +173,81 @@ func (m members) delta(old members) string {
 	return b.String()
 }
 
-func choices(c Config, t Topology) string {
-	var b strings.Builder
-	split := shares(c, t, false)
+// allocation is a detached snapshot. Never compare a new measurement against
+// the previous *proposal*: a succession of small changes must accumulate
+// against the distribution the kernel actually uses.
+type selectorLink struct {
+	mark                    uint32
+	key                     string
+	weight, priority, index int
+	live                    bool
+}
+type allocation struct {
+	split, game                       []int
+	links                             []selectorLink
+	gameClients                       string
+	defaultIf                         int
+	manual, pause, failover, gameMode bool
+}
+
+func allocationFor(c Config, t Topology) allocation {
+	a := allocation{split: shares(c, t, false), defaultIf: t.Default, manual: c.Manual,
+		pause: c.Pause, failover: c.Failover, gameMode: c.Game, links: make([]selectorLink, len(t.Links))}
 	for i, l := range t.Links {
-		l.Share = split[i]
-		l.GameShare = 0
+		a.links[i] = selectorLink{l.mark(), l.Key, l.Weight, l.Priority, l.Paths[0].Index, l.Health[0].Live}
 	}
-	fmt.Fprintln(&b, "flush chain", table, "select4")
 	if c.Game {
-		game := shares(c, t, true)
-		for i, l := range t.Links {
-			l.GameShare = game[i]
+		a.game = shares(c, t, true)
+		a.gameClients = strings.Join(c.GameClients, ", ")
+	}
+	return a
+}
+
+func (a allocation) reuse(old allocation) bool {
+	if a.defaultIf != old.defaultIf || a.manual != old.manual || a.pause != old.pause ||
+		a.failover != old.failover || a.gameMode != old.gameMode || a.gameClients != old.gameClients ||
+		!slices.Equal(a.links, old.links) || !slices.Equal(a.game, old.game) || len(a.split) != len(old.split) {
+		return false
+	}
+	// Bound total probability mass moved, not each of up to 16 differences.
+	// Moving 10 of 1024 buckets is 0.977 percentage points. A newly recruited
+	// or withdrawn WAN must never be held, even if its share is one bucket.
+	moved := 0
+	for i, n := range a.split {
+		prev := old.split[i]
+		if (prev == 0) != (n == 0) || (a.manual && prev != n) {
+			return false
 		}
-		pick := picker(t, game)
+		if n > prev {
+			moved += n - prev
+		}
+	}
+	return moved <= bucketCount/100
+}
+
+func (a allocation) publish(t Topology) {
+	for i, l := range t.Links {
+		l.Share, l.GameShare = a.split[i], 0
+		if a.gameMode {
+			l.GameShare = a.game[i]
+		}
+	}
+}
+
+func (a allocation) render(t Topology) string {
+	var b strings.Builder
+	fmt.Fprintln(&b, "flush chain", table, "select4")
+	if a.gameMode {
+		pick := picker(t, a.game)
 		if pick != "return" {
 			client := ""
-			if len(c.GameClients) > 0 {
-				client = "ip saddr { " + strings.Join(c.GameClients, ", ") + " } "
+			if a.gameClients != "" {
+				client = "ip saddr { " + a.gameClients + " } "
 			}
 			fmt.Fprintf(&b, "add rule %s select4 %smeta l4proto udp %s return\n", table, client, pick)
 		}
 	}
-	fmt.Fprintf(&b, "add rule %s select4 %s\n", table, picker(t, split))
+	fmt.Fprintf(&b, "add rule %s select4 %s\n", table, picker(t, a.split))
 	return b.String()
 }
 
@@ -285,6 +337,12 @@ func rules(c Config, t Topology, f features) string {
 	if c.IPv6 {
 		line(" chain select6 { }")
 	}
+	// Both the established fast path and newly classified flows restore from
+	// the current per-family eligibility set (never just a mark prefix).
+	line(" chain restore_mark {")
+	line("  meta nfproto ipv4 ct mark @route4 meta mark set ct mark")
+	line("  meta nfproto ipv6 ct mark @route6 meta mark set ct mark")
+	line(" }")
 	line(" chain steer {")
 	line("  ct direction reply return")
 	line("  meta mark != 0 return")
@@ -295,6 +353,10 @@ func rules(c Config, t Topology, f features) string {
 	line("  ip6 daddr != 2000::/3 return")
 	line("  udp dport { 53, 67, 68, 546, 547, 5353, 5355 } return")
 	line("  tcp dport { 22, 53 } return")
+	// Keep every per-packet exclusion above this dispatch: local routes and
+	// packet marks can change during an established connection. goto returns
+	// to the caller of steer without entering the new-flow admission path.
+	line("  ct state established goto restore_mark")
 	line("  ct state { invalid, untracked } return")
 	line("  ct mark 0 meta l4proto @blocked_l4 return")
 	// Bound admission within a sampling interval. Excess UDP stays on the
@@ -306,8 +368,7 @@ func rules(c Config, t Topology, f features) string {
 	if c.IPv6 {
 		line("  meta nfproto ipv6 ct state new ct mark 0 jump select6")
 	}
-	line("  meta nfproto ipv4 ct mark @route4 meta mark set ct mark")
-	line("  meta nfproto ipv6 ct mark @route6 meta mark set ct mark")
+	line("  jump restore_mark")
 	if f.timeout {
 		line("  meta nfproto ipv4 meta l4proto udp ct state new meta mark & 0xffffff00 == 0x4e4d0000 ct timeout set \"udp4\"")
 	}
@@ -371,6 +432,7 @@ func (p *basePolicy) matches(c Config, t Topology) bool {
 
 type Firewall struct {
 	body, pick string
+	selected   allocation
 	live       livePolicy
 	base       basePolicy
 	members    members
@@ -406,6 +468,7 @@ func (fw *Firewall) remove() error {
 	}
 	fw.body = ""
 	fw.pick = ""
+	fw.selected = allocation{}
 	fw.live = livePolicy{}
 	fw.base = basePolicy{}
 	fw.members = members{}
@@ -414,8 +477,10 @@ func (fw *Firewall) remove() error {
 
 // Each nft batch is atomic. Try the actual rules, preserving either feature
 // independently, and cache only the combination the kernel accepted.
-func (fw *Firewall) install(c Config, t Topology, prefix, pick string, run func(string) error) error {
+func (fw *Firewall) install(c Config, t Topology, prefix string, run func(string) error) error {
 	var err error
+	a := allocationFor(c, t)
+	pick := a.render(t)
 	live := livePolicyFor(c, t)
 	m := membersFor(t)
 	initialize := m.delta(members{}) + live.delta(livePolicy{})
@@ -427,7 +492,8 @@ func (fw *Firewall) install(c Config, t Topology, prefix, pick string, run func(
 		if err = run(prefix + body + initialize + pick); err == nil {
 			fw.features, fw.body, fw.pick, fw.last, fw.live = f, body, pick, time.Now(), live
 			fw.base = basePolicyFor(c, t)
-			fw.members = m
+			fw.members, fw.selected = m, a
+			a.publish(t)
 			return nil
 		}
 	}
@@ -435,7 +501,6 @@ func (fw *Firewall) install(c Config, t Topology, prefix, pick string, run func(
 }
 
 func (fw *Firewall) sync(c Config, t Topology) error {
-	pick := choices(c, t)
 	script := ""
 	if fw.body == "" || !fw.base.matches(c, t) {
 		exists, e := tableExists()
@@ -445,29 +510,37 @@ func (fw *Firewall) sync(c Config, t Topology) error {
 		if exists {
 			script = "delete table " + table + "\n"
 		}
-		return fw.install(c, t, script, pick, nft)
+		return fw.install(c, t, script, nft)
 	}
-	return fw.refreshTopology(pick, livePolicyFor(c, t), t, time.Now(), nft)
+	return fw.refreshTopology(c, t, time.Now(), nft)
 }
 
 // Snapshot membership only on a topology change; do not re-render or clone
 // prefix lists on every controller tick. Advance the cache only after commit.
-func (fw *Firewall) refreshTopology(pick string, live livePolicy, t Topology, now time.Time, run func(string) error) error {
-	if fw.members.matches(t) {
-		return fw.refresh(pick, live, now, run)
+func (fw *Firewall) refreshTopology(c Config, t Topology, now time.Time, run func(string) error) error {
+	next := fw.members
+	delta := ""
+	membershipChanged := !next.matches(t)
+	if membershipChanged {
+		next = membersFor(t)
+		delta = next.delta(fw.members)
 	}
-	next := membersFor(t)
-	delta := next.delta(fw.members)
+	live := livePolicyFor(c, t)
+	a := allocationFor(c, t)
+	pick := fw.pick
+	if membershipChanged || live != fw.live || !a.reuse(fw.selected) {
+		pick = a.render(t)
+	} else {
+		a = fw.selected
+	}
 	if err := fw.applyDelta(pick, live, now, run, delta); err != nil {
 		return err
 	}
-	fw.members = next
+	fw.members, fw.selected = next, a
+	a.publish(t)
 	return nil
 }
 
-func (fw *Firewall) refresh(pick string, live livePolicy, now time.Time, run func(string) error) error {
-	return fw.applyDelta(pick, live, now, run, "")
-}
 func (fw *Firewall) applyDelta(pick string, live livePolicy, now time.Time, run func(string) error, membershipDelta string) error {
 	heartbeat := now.Sub(fw.last) > 8*time.Second
 	script := membershipDelta + live.delta(fw.live)

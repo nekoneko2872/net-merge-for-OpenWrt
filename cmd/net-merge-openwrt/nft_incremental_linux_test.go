@@ -21,7 +21,7 @@ func TestNFTIncrementalFailoverAndUDPGate(t *testing.T) {
 	var fw Firewall
 	var script string
 	capture := func(s string) error { script = s; return nil }
-	if err := fw.install(c, top, "", choices(c, top), capture); err != nil {
+	if err := fw.install(c, top, "", capture); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(script, "limit rate over") || !strings.Contains(script, "route4 { 0x4e4d0001, 0x4e4d0002 }") {
@@ -34,7 +34,7 @@ func TestNFTIncrementalFailoverAndUDPGate(t *testing.T) {
 	if !fw.base.matches(c, top) {
 		t.Fatal("runtime change incorrectly counted as static")
 	}
-	if err := fw.refresh(choices(c, top), livePolicyFor(c, top), start.Add(4*time.Second), capture); err != nil {
+	if err := fw.refreshTopology(c, top, start.Add(4*time.Second), capture); err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range []string{"route4 { 0x4e4d0002 }", "route6 { 0x4e4d0002 }", "blocked_l4 { udp }", "flush chain inet net_merge select4", "flush chain inet net_merge select6", "2001:db8:2::/64"} {
@@ -52,16 +52,16 @@ func TestNFTIncrementalFailoverAndUDPGate(t *testing.T) {
 	}
 	n := 0
 	count := func(s string) error { n++; script = s; return nil }
-	if err := fw.refresh(fw.pick, fw.live, start.Add(5*time.Second), count); err != nil || n != 0 {
+	if err := fw.refreshTopology(c, top, start.Add(5*time.Second), count); err != nil || n != 0 {
 		t.Fatal(err, n)
 	}
-	if err := fw.refresh(fw.pick, fw.live, start.Add(9*time.Second), count); err != nil || n != 1 || script != "flush set inet net_merge alive\nadd element inet net_merge alive { ipv4, ipv6 }\n" {
+	if err := fw.refreshTopology(c, top, start.Add(9*time.Second), count); err != nil || n != 1 || script != "flush set inet net_merge alive\nadd element inet net_merge alive { ipv4, ipv6 }\n" {
 		t.Fatal(err, n, script)
 	}
 	// Reopen gate and remove all marks: an empty set must only be flushed.
 	top.Links[1].UDP = 0
 	top.Links[1].Health = [2]Health{}
-	if err := fw.refresh(choices(c, top), livePolicyFor(c, top), start.Add(11*time.Second), capture); err != nil {
+	if err := fw.refreshTopology(c, top, start.Add(11*time.Second), capture); err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range []string{"flush set inet net_merge route4", "flush set inet net_merge route6", "flush set inet net_merge blocked_l4"} {
@@ -120,15 +120,15 @@ func TestNFTStaticPolicySnapshotsAndFailure(t *testing.T) {
 	}
 	var fw Firewall
 	dummy := func(s string) error { return nil }
-	if e := fw.install(c, top, "", "first\n", dummy); e != nil {
+	if e := fw.install(c, top, "", dummy); e != nil {
 		t.Fatal(e)
 	}
-	stamp, live := fw.last, fw.live
+	stamp, live, origPick := fw.last, fw.live, fw.pick
 	bad := errors.New("transaction failed")
-	if e := fw.refresh("new\n", livePolicy{}, stamp.Add(time.Minute), func(s string) error { return bad }); !errors.Is(e, bad) {
+	if e := fw.applyDelta("new\n", livePolicy{}, stamp.Add(time.Minute), func(s string) error { return bad }, ""); !errors.Is(e, bad) {
 		t.Fatal(e)
 	}
-	if fw.body != "" || fw.pick != "first\n" || fw.live != live || fw.last != stamp {
+	if fw.body != "" || fw.pick != origPick || fw.live != live || fw.last != stamp {
 		t.Fatal("failed batch committed cache or failed to force reinstall")
 	}
 }
@@ -168,7 +168,7 @@ func TestNFTTopologyMembersCommitAtomically(t *testing.T) {
 	var script string
 	calls := 0
 	capture := func(s string) error { calls++; script = s; return nil }
-	if e := fw.install(c, top, "", choices(c, top), capture); e != nil {
+	if e := fw.install(c, top, "", capture); e != nil {
 		t.Fatal(e)
 	}
 	// Snapshot must be detached from a caller which mutates in place.
@@ -181,12 +181,12 @@ func TestNFTTopologyMembersCommitAtomically(t *testing.T) {
 	}
 	stamp := fw.last.Add(time.Second)
 	errWanted := errors.New("reject batch")
-	if e := fw.refreshTopology(choices(c, top), livePolicyFor(c, top), top, stamp, func(s string) error { return errWanted }); !errors.Is(e, errWanted) || fw.members.matches(top) {
+	if e := fw.refreshTopology(c, top, stamp, func(s string) error { return errWanted }); !errors.Is(e, errWanted) || fw.members.matches(top) {
 		t.Fatal("failed batch committed membership")
 	}
 	// Test a fresh installation followed by one joint delta.
 	c, top = incrementalCase()
-	if e := fw.install(c, top, "", choices(c, top), capture); e != nil {
+	if e := fw.install(c, top, "", capture); e != nil {
 		t.Fatal(e)
 	}
 	top.Links[1].Paths = [2]Path{}
@@ -195,7 +195,7 @@ func TestNFTTopologyMembersCommitAtomically(t *testing.T) {
 	top.Local[0][0] = "172.16.1.0/24"
 	calls = 0
 	stamp = fw.last.Add(time.Second)
-	if e := fw.refreshTopology(choices(c, top), livePolicyFor(c, top), top, stamp, capture); e != nil || calls != 1 {
+	if e := fw.refreshTopology(c, top, stamp, capture); e != nil || calls != 1 {
 		t.Fatal(e, calls)
 	}
 	for _, want := range []string{`lan_ifaces { "br-guest" }`, `wan_ifaces { "wan1" }`, "local4 { 172.16.1.0/24 }", "route4 { 0x4e4d0001 }", "route6 { 0x4e4d0001 }", "flush chain inet net_merge select4"} {
@@ -208,7 +208,7 @@ func TestNFTTopologyMembersCommitAtomically(t *testing.T) {
 			t.Fatalf("unexpected %s:\n%s", no, script)
 		}
 	}
-	if e := fw.refreshTopology(choices(c, top), livePolicyFor(c, top), top, stamp, capture); e != nil || calls != 1 {
+	if e := fw.refreshTopology(c, top, stamp, capture); e != nil || calls != 1 {
 		t.Fatal("unchanged topology called nft", calls, e)
 	}
 }
